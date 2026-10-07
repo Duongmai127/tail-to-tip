@@ -1,0 +1,15 @@
+data_root: /home/maix1/data/needle            # <video>/{frames,masks,keypoints.json}
+splits_dir: splits
+output_dir: outputs/ellipsoid-1
+train_json: splits/train.json
+val_json: splits/val.json
+num_workers: 12        # roughly your CPU core count; 0 for debugging
+batch_size: 32        # lower if you run out of GPU memory
+split_videos:
+  train: [trachea_1, ch_suture_1, suture1, ch_circlexy_1, ch_figure8_1, ch_ingrasp_rot1,
+          ch_linearz, ch_chicken_1, chicken_1, grasper_tracking_1,
+          "2025-10-31_aero_3suture_sped", "2026-02-24_grasping_trachea1",
+          "2026-02-24_trachea2", "2026-03-09_cadaver1", aero_1throw-v3]
+  val: [trachea_4, ch_suture_2, suture2, ch_figure8_2, ch_ingrasp_rot3,
+        ch_chicken_2, chicken_2, ch_circlexz_1, "2026-02-24_trachea3",
+        grasper_tracking_2, aero_1throw-v4]

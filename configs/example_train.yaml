@@ -1,0 +1,50 @@
+# Example training config. Copy to configs/local/ (git-ignored) and edit the paths:
+#     cp configs/example_train.yaml configs/local/train.yaml
+#     python scripts/train.py --config configs/local/train.yaml
+# Settings of the final model: 768-px input, focal heatmap loss, visibility head, false-end
+# penalty, 40-epoch cosine schedule run to the end, best checkpoint by Dice + keypoint F1.
+# Any field of src/curved_needle_tracking/config.py can be set here or with --set key=value.
+
+# ---- paths ----
+output_dir: outputs/my_run                 # best_model.pt, last_model.pt, history.csv, config.yaml
+train_json: splits/final/train.json        # from scripts/make_splits.py
+val_json: splits/final/val.json
+test_json: splits/final/test.json
+path_remap: {}                             # if the data moved since the split JSONs were written:
+                                           #   {"/old/prefix/in/the/jsons": "/new/prefix"}
+
+# ---- data ----
+img_size: 768
+batch_size: 16                             # ~15 GiB GPU memory at 768 px; 32 needs ~30 GiB
+num_workers: 16                            # about the number of CPU cores
+tail_sigma: 9.0                            # heatmap gaussians, px at img_size (6 / 3 at 512 px)
+tip_sigma: 4.5
+gauss_noise_std_range: [0.01, 0.04]        # fraction of the intensity range
+
+# ---- model ----
+encoder_name: resnet34
+encoder_weights: imagenet
+presence_head: true                        # trained, but the final rule decides visibility from the heatmap
+
+# ---- loss ----
+kp_loss: focal                             # CenterNet focal loss on the tail / tip heatmaps
+kp_focal_weight: 1.0
+presence_weight: 1.0
+false_end_weight: 1.0                      # penalty on the heatmaps at needle ends that are not tail / tip
+false_end_sigma: 4.5
+ell_start_epoch: 1000                      # ellipse regularizer off
+
+# ---- training ----
+epochs: 40
+lr: 1.0e-4
+weight_decay: 0.05
+freeze_encoder_epochs: 5
+early_stop_patience: 1000                  # > epochs: the cosine schedule runs to the end
+seed: 29
+
+# ---- validation during training / checkpoint selection ----
+select_score: dice_f1                      # Dice + mean keypoint F1
+presence_source: head_and_peak             # visibility = head > presence_thresh and peak > peak_thresh
+presence_thresh: 0.5
+peak_thresh: [0.3, 0.3]                    # (tail, tip)
+kp_tol_px: [6.0, 4.0]                      # (tail, tip) radius of a correct keypoint, px of a 512-px input

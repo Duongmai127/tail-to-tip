@@ -1,0 +1,32 @@
+# Example evaluation / inference config. Copy to configs/local/ (git-ignored) and edit:
+#     cp configs/example_eval.yaml configs/local/eval.yaml
+#     python scripts/evaluate.py --config configs/local/eval.yaml --split val     # or test
+# The model fields must match the config the checkpoint was trained with (example_train.yaml).
+
+# ---- paths ----
+checkpoint: outputs/my_run/best_model.pt
+output_dir: outputs/my_run_eval            # <split>_eval/ and <split>_sequences/ are written here
+val_json: splits/final/val.json
+test_json: splits/final/test.json
+path_remap: {}                             # {"/old/prefix/in/the/jsons": "/new/prefix"} if the data moved
+num_workers: 16
+batch_size: 16
+
+# ---- model (as trained) ----
+img_size: 768
+encoder_name: resnet34
+presence_head: true
+kp_loss: focal
+
+# ---- visibility decision ----
+presence_source: heatmap                   # visible = heatmap peak > presence_thresh (visibility head unused)
+presence_thresh: 0.3
+visibility_smoothing: majority             # along each sequence: majority | hysteresis | none
+majority_window: 5                         # centred vote: offline only (uses future frames)
+hyst_on: [0.35, 0.35]                      # hysteresis (causal, for live video): visible above on,
+hyst_off: [0.25, 0.25]                     #   hidden below off; (tail, tip)
+
+# ---- metrics ----
+metric_ref_size: 512                       # pixel metrics in px of a 512-px input
+kp_tol_px: [6.0, 4.0]                      # (tail, tip) radius of a correct keypoint
+id_near_px: 15.0                           # endpoint this close to the OTHER endpoint = identity error

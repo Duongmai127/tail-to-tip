@@ -1,0 +1,11 @@
+# Example sequence-level split for scripts/make_splits.py. Copy to configs/local/splits.yaml
+# (git-ignored) and list your own sequences. Names are sequence folders relative to the data
+# root (<session>/<sequence>, the folders that hold frames/, masks/ and keypoints.json).
+# Every sequence not listed under val or test goes to train; a sequence may appear only once.
+val:
+  - session_a/sequence_02
+  - session_b/sequence_04
+  - session_c/sequence_01
+test:
+  - session_a/sequence_05
+  - session_b/sequence_07

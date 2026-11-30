@@ -57,6 +57,15 @@ class Config:
     brightness_contrast_limit: float = 0.2
     brightness_contrast_p: float = 0.5
     gauss_noise_p: float = 0.3
+    # noise std as a fraction of the intensity range. albumentations 2.x defaults to
+    # (0.2, 0.44), far stronger than the 1.x default this pipeline was written for.
+    gauss_noise_std_range: list[float] = field(default_factory=lambda: [0.01, 0.04])
+
+    # ---- centerline targets (need centerline_points in the split JSON, see make_splits.py) ----
+    centerline_targets: bool = False        # also return centerline heatmap, direction field, points
+    max_centerline_points: int = 20         # point lists are padded to this length
+    cl_sigma: float = 2.0                   # centerline heatmap gaussian sigma (px, at img_size)
+    dir_band_px: float = 4.0                # direction target on mask pixels this close to the centerline
 
     # ---- model ----
     encoder_name: str = "resnet34"
@@ -66,6 +75,30 @@ class Config:
     # ---- loss ----
     kp_heatmap_weight: float = 100.0
     kp_heatmap_pos_weight: float = 50.0     # upweights pixels near the gaussian peak vs background
+
+    # ---- step 1: keypoint loss, visibility head, false-end negatives (defaults = baseline) ----
+    kp_loss: str = "mse"                    # "mse": weighted MSE above (baseline) | "focal": CenterNet focal loss
+    kp_focal_weight: float = 1.0            # weight of the focal loss (kp_heatmap_weight applies to "mse" only)
+    focal_alpha: float = 2.0                # focal exponent on the prediction
+    focal_beta: float = 4.0                 # down-weights negatives near a GT peak: (1 - gt)^beta
+    presence_head: bool = False             # per-keypoint visibility logits from the deepest encoder features
+    presence_weight: float = 1.0            # BCE weight of the visibility head
+    presence_source: str = "heatmap"        # what decides "visible" at eval: "heatmap" peak > presence_thresh,
+                                            # "head": sigmoid(head) > presence_thresh, or "head_and_peak":
+                                            # head as above AND heatmap peak > peak_thresh[tail, tip]
+    peak_thresh: list[float] = field(default_factory=lambda: [0.3, 0.3])   # (tail, tip), "head_and_peak" only
+    # temporal smoothing of the visibility decision along each sequence (evaluation / inference;
+    # frames whose numbers are not consecutive start a new stretch)
+    visibility_smoothing: str = "none"      # "none" | "majority": centred majority vote over
+                                            # majority_window frames (offline, uses future frames) |
+                                            # "hysteresis": causal, on > hyst_on, off < hyst_off
+                                            # (score = heatmap peak or head probability)
+    majority_window: int = 5
+    hyst_on: list[float] = field(default_factory=lambda: [0.35, 0.35])    # (tail, tip)
+    hyst_off: list[float] = field(default_factory=lambda: [0.25, 0.25])   # (tail, tip)
+    checkpoint: str | None = None           # evaluation: checkpoint to load (default <output_dir>/best_model.pt)
+    false_end_weight: float = 0.0           # penalty on tail / tip heatmaps at false ends (0 = off)
+    false_end_sigma: float = 3.0            # gaussian sigma (px at img_size) of a false end
 
     # ---- ellipse regularizer (see ellipse_regularizer.py) ----
     ell_shape_weight: float = 0.05          # predicted mask pixels should lie on one ellipse
@@ -96,6 +129,12 @@ class Config:
     # ---- evaluation ----
     presence_thresh: float = 0.5            # heatmap peak above this = "keypoint detected"
     px_err_target: float = 10.0             # px error at which the score penalty saturates
+    metric_ref_size: int = 512              # pixel metrics / thresholds below are in pixels of an input of
+                                            # this size, so runs with different img_size stay comparable
+    id_near_px: float = 15.0                # endpoint predicted this close (ref px) to the OTHER endpoint = identity error
+    kp_tol_px: list[float] = field(default_factory=lambda: [6.0, 4.0])   # (tail, tip) radius (ref px) of a correct keypoint
+    select_score: str = "legacy"            # checkpoint selection: "legacy" = Dice + 0.5 presence acc - 0.5 px penalty,
+                                            # "dice_f1" = Dice + mean keypoint F1 (tail, tip)
     n_qualitative: int = 20
     n_best_worst: int = 10
 

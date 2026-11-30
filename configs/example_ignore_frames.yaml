@@ -1,0 +1,15 @@
+# Example list of frames left out of the dataset. Copy to configs/local/ignore_frames.yaml
+# (git-ignored). `frames` is an inclusive range of frame numbers; `seq` is the sequence folder
+# relative to the data root.
+# Manual entries: no `auto` key, edit freely. Entries with `auto: true` are rewritten by the
+# script that owns their `reason` (src/curved_needle_tracking/frame_ignore.py):
+#   kp_piece_removed     scripts/select_mask_pieces.py
+#   centerline_past_kp   scripts/sample_centerline_points.py
+- seq: "session_a/sequence_03"
+  frames: [170, 360]
+
+# ---- auto: kp_piece_removed (2 frames) ----
+- seq: "session_b/sequence_02"
+  frames: [41, 42]
+  reason: "kp_piece_removed"
+  auto: true

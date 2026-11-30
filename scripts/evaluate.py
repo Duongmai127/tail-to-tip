@@ -1,36 +1,40 @@
 """
-Evaluate a checkpoint: aggregate + per-sample metrics and qualitative figures
-(random samples, best-k and worst-k by composite score).
+Evaluate a checkpoint on a split: one model pass, the visibility decision (with optional
+temporal smoothing along each sequence), all metrics, and figures.
 
-    python scripts/evaluate.py --config outputs/exp1/config.yaml
-    python scripts/evaluate.py --config my.yaml --checkpoint colab_best_model.pt --split val
-    python scripts/evaluate.py --config outputs/exp1/config.yaml --diagnostics
+    python scripts/evaluate.py --config configs/local/final.yaml --split test
+    python scripts/evaluate.py --config my.yaml --checkpoint other.pt --split val --diagnostics
 
-Defaults: checkpoint = <output_dir>/best_model.pt, split = test,
-          results   = <output_dir>/<split>_eval
-Accepts both new checkpoints and bare state_dicts (as saved by the Colab notebook).
+Checkpoint: --checkpoint, else cfg.checkpoint, else <output_dir>/best_model.pt.
+Visibility: cfg.presence_source / presence_thresh / peak_thresh, smoothed per
+cfg.visibility_smoothing (none | majority | hysteresis), see evaluation.decide_visibility.
+
+Writes (layout read by scripts/report_pdf.py):
+  <output_dir>/<split>_eval/       summary_metrics.json, per_sample_metrics.csv,
+                                   qualitative/{random,best,worst,identity_errors}/*.png
+  <output_dir>/<split>_sequences/  per_frame.csv, per_sequence.csv, summary.json,
+                                   threshold_sweep.csv, smoothing_sweep.csv
+both with eval_config.yaml. Pixel values are in px of a metric_ref_size input.
 --diagnostics also prints heatmap peak confidence and tail/tip peak separation.
 """
 
 from __future__ import annotations
 
-import heapq
-import itertools
 import json
+import random
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
 import torch
 from matplotlib.figure import Figure  # OO API: works headless, no pyplot state
-from tqdm import tqdm
 
 from curved_needle_tracking.config import Config, config_parser, resolve_device
-from curved_needle_tracking.dataset import IMAGENET_MEAN, IMAGENET_STD, build_dataset, build_loader
-from curved_needle_tracking.metrics import (decode_heatmap, dice_score, eval_composite_score, keypoint_metrics,
-                            keypoint_metrics_per_kp, per_sample_dice, per_sample_px_err)
-from curved_needle_tracking.model import build_model, load_checkpoint
-
+from curved_needle_tracking.dataset import IMAGENET_MEAN, IMAGENET_STD, build_loader
+from curved_needle_tracking.evaluation import (add_endpoint_errors, decide_visibility, frame_summary, load_model,
+                                               per_sequence, predict_frames, rule_name, smoothing_sweep,
+                                               temporal_summary, threshold_sweep)
+from curved_needle_tracking.metrics import KP_NAMES, decode_heatmap
 
 # ---- figures -------------------------------------------------------------------
 def unnormalize(img_tensor):
@@ -78,83 +82,89 @@ def save_figure(record: dict, save_path, img_size: int, title_prefix: str = "") 
     fig.savefig(save_path, bbox_inches="tight", dpi=120)
 
 
-# ---- evaluation ----------------------------------------------------------------
-@torch.no_grad()
-def evaluate(model, loader, output_dir, device, img_size: int = 512, presence_thresh: float = 0.5,
-             px_err_target: float = 10.0, n_qualitative: int = 20, n_best_worst: int = 10) -> dict:
-    model.eval()
-    output_dir = Path(output_dir)
-    for sub in ("random", "best", "worst"):
-        (output_dir / "qualitative" / sub).mkdir(parents=True, exist_ok=True)
+# ---- pipeline ------------------------------------------------------------------
+SAMPLE_COLS = ("gt_visible", "identity_error", "flip", "tip_on_other", "tail_on_other", "tip_false", "tail_false",
+               "tip_miss", "tail_miss", "tail_err_px", "tip_err_px", "tail_tp", "tip_tp")
 
-    sample_rows, batch_metrics = [], []
-    # Bounded heaps keep only the current best/worst k samples' tensors in memory
-    best_heap, worst_heap = [], []   # entries: (key, tiebreak, record)
-    tiebreak = itertools.count()
-    random_saved = 0
 
-    for batch in tqdm(loader, desc="evaluate"):
-        image = batch["image"].to(device)
-        mask_gt = batch["mask"].to(device)
-        kp_gt = batch["keypoints"].to(device)
-        kp_valid_gt = batch["kp_valid"].to(device)
+def draw_figures(model, ds, df, cfg, device, out_dir: Path) -> None:
+    """Re-run the model on a few frames and draw them with the DECIDED (smoothed) visibility."""
+    n, nb = cfg.n_qualitative, cfg.n_best_worst
+    picks = {"random": random.Random(0).sample(range(len(df)), min(n, len(df))),
+             "best": df.nlargest(nb, "score").index.tolist(),
+             "worst": df.nsmallest(nb, "score").index.tolist(),
+             "identity_errors": df.index[df["identity_error"] == 1][:n].tolist()}
+    s = cfg.img_size / cfg.metric_ref_size
+    for cat, rows in picks.items():
+        (out_dir / "qualitative" / cat).mkdir(parents=True, exist_ok=True)
+        for rank, i in enumerate(rows):
+            r = df.loc[i]
+            sample = ds[int(r["idx"])]
+            with torch.no_grad():
+                mask_l, _, _ = model(sample["image"][None].to(device))
+            coords = torch.tensor([[r[f"{k}_pred_x"] * s, r[f"{k}_pred_y"] * s] for k in KP_NAMES])
+            record = {"image": sample["image"], "mask_gt": sample["mask"], "frame_path": r["frame_path"],
+                      "pred_mask": (torch.sigmoid(mask_l[0].float()) > 0.5).float().cpu(),
+                      "coords": coords, "presence": torch.tensor([r["tail_present"], r["tip_present"]]),
+                      "kp_gt": sample["keypoints"], "kp_valid_gt": sample["kp_valid"],
+                      "dice": r["mask_dice"], "mean_px_err": r["mean_px_err"]}
+            name = f"sample_{rank:03d}.png" if cat in ("random", "identity_errors") else f"rank_{rank + 1:02d}.png"
+            prefix = {"best": f"[best {rank + 1}] ", "worst": f"[worst {rank + 1}] ",
+                      "identity_errors": "[identity error] "}.get(cat, "")
+            save_figure(record, out_dir / "qualitative" / cat / name, cfg.img_size, title_prefix=prefix)
 
-        mask_logits, heatmap_logits = model(image)
-        pred_mask = (torch.sigmoid(mask_logits) > 0.5).float()
-        coords, presence, _ = decode_heatmap(heatmap_logits, presence_thresh)
 
-        batch_metrics.append({
-            "dice": dice_score(mask_logits, mask_gt),
-            **keypoint_metrics(heatmap_logits, kp_gt, kp_valid_gt, img_size, presence_thresh),
-            **keypoint_metrics_per_kp(heatmap_logits, kp_gt, kp_valid_gt, img_size, presence_thresh),
-        })
+def run_evaluation(cfg, split: str, checkpoint: Path, out_eval: Path | None, out_seq: Path | None,
+                   figures: bool = True, diagnostics: bool = False) -> dict:
+    device = resolve_device(cfg.device)
+    model, info = load_model(cfg, checkpoint, device)
+    print(f"loaded {checkpoint}" + (f" (epoch {info['epoch']})" if "epoch" in info else ""))
+    raw, ds = predict_frames(model, cfg, split, device)
+    print(f"visibility: {rule_name(cfg, raw['tip_presence_prob'].notna().any())}")
+    df = decide_visibility(raw, cfg)
+    df, e = add_endpoint_errors(df, cfg)
+    df["mean_px_err"] = df[["tail_err_px", "tip_err_px"]].mean(axis=1)
+    df["score"] = df["mask_dice"] - (df["mean_px_err"] / cfg.px_err_target).clip(upper=1).fillna(0)
+    summary = frame_summary(df, e, cfg)
+    per_seq = per_sequence(df)
+    temporal = temporal_summary(per_seq)
 
-        for i in range(image.shape[0]):
-            d = per_sample_dice(mask_logits[i], mask_gt[i])
-            px_err = per_sample_px_err(coords[i], presence[i], kp_gt[i], kp_valid_gt[i], img_size)
-            score = eval_composite_score(d, px_err, px_err_target)
-            row = {"frame_path": batch["frame_path"][i], "dice": d, "mean_px_err": px_err, "score": score}
-            sample_rows.append(row)
-            record = {**row,
-                      "image": image[i].cpu(), "mask_gt": mask_gt[i].cpu(), "pred_mask": pred_mask[i].cpu(),
-                      "coords": coords[i].cpu(), "presence": presence[i].cpu(),
-                      "kp_gt": kp_gt[i].cpu(), "kp_valid_gt": kp_valid_gt[i].cpu()}
+    if out_eval is not None:
+        out_eval.mkdir(parents=True, exist_ok=True)
+        cfg.save(out_eval / "eval_config.yaml")
+        (out_eval / "summary_metrics.json").write_text(json.dumps(summary, indent=2, default=float))
+        cols = ["frame_path", "seq", "frame", "mask_dice", "mean_px_err", "score", *SAMPLE_COLS,
+                *[c for c in df.columns if c.startswith("mask_") and c != "mask_dice"]]
+        df[cols].rename(columns={"mask_dice": "dice"}).to_csv(out_eval / "per_sample_metrics.csv", index=False)
+        if figures:
+            draw_figures(model, ds, df, cfg, device, out_eval)
+    if out_seq is not None:
+        out_seq.mkdir(parents=True, exist_ok=True)
+        cfg.save(out_seq / "eval_config.yaml")
+        df.drop(columns=["frame_path"]).to_csv(out_seq / "per_frame.csv", index=False)
+        per_seq.to_csv(out_seq / "per_sequence.csv", index=False)
+        (out_seq / "summary.json").write_text(json.dumps(
+            {"checkpoint": str(checkpoint), "split": split, "visibility_rule": summary["visibility_rule"],
+             "frame_level": {k: v for k, v in summary.items() if not k.startswith("mask_")},
+             "temporal": temporal}, indent=2, default=float))
+        threshold_sweep(raw.sort_values(["seq", "frame"])).to_csv(out_seq / "threshold_sweep.csv", index=False)
+        sm = smoothing_sweep(raw, cfg)
+        sm.to_csv(out_seq / "smoothing_sweep.csv", index=False)
+        print("\nvisibility smoothing sweep (same single-frame rule; rates in %):")
+        pct = {c: (100 * sm[c]).round(1) for c in sm.columns if c.endswith("_rate")}
+        print(sm.assign(**pct).round(2).to_string(index=False))
 
-            if random_saved < n_qualitative:
-                save_figure(record, output_dir / "qualitative" / "random" / f"sample_{random_saved:03d}.png",
-                            img_size)
-                random_saved += 1
-
-            t = next(tiebreak)
-            for heap, key in ((best_heap, score), (worst_heap, -score)):
-                if len(heap) < n_best_worst:
-                    heapq.heappush(heap, (key, t, record))
-                elif key > heap[0][0]:
-                    heapq.heapreplace(heap, (key, t, record))
-
-    df_batch = pd.DataFrame(batch_metrics)
-    summary = df_batch.mean(numeric_only=True).to_dict()
-    df_samples = pd.DataFrame(sample_rows)
-    df_samples.to_csv(output_dir / "per_sample_metrics.csv", index=False)
-    df_batch.to_csv(output_dir / "per_batch_metrics.csv", index=False)
-    with open(output_dir / "summary_metrics.json", "w") as f:
-        json.dump(summary, f, indent=4)
-    print("summary:", json.dumps(summary, indent=2))
-
-    best = [r for _, _, r in sorted(best_heap, key=lambda e: e[0], reverse=True)]    # highest first
-    worst = [r for _, _, r in sorted(worst_heap, key=lambda e: e[0], reverse=True)]  # lowest first
-    for rank, rec in enumerate(worst):
-        save_figure(rec, output_dir / "qualitative" / "worst" / f"rank_{rank + 1:02d}.png", img_size,
-                    title_prefix=f"[worst {rank + 1}] ")
-    for rank, rec in enumerate(best):
-        save_figure(rec, output_dir / "qualitative" / "best" / f"rank_{rank + 1:02d}.png", img_size,
-                    title_prefix=f"[best {rank + 1}] ")
-
-    cols = ["frame_path", "dice", "mean_px_err", "score"]
-    print(f"\n-- top-{n_best_worst} best --")
-    print(df_samples.nlargest(n_best_worst, "score")[cols].to_string(index=False))
-    print(f"\n-- top-{n_best_worst} worst --")
-    print(df_samples.nsmallest(n_best_worst, "score")[cols].to_string(index=False))
+    show = ["dice", "mask_dice_tol", "mask_cl_dice", "tail_pck_loc@4", "tip_pck_loc@4", "tail_pck@4", "tip_pck@4",
+            "tail_f1", "tip_f1", "tip_false_rate", "tip_miss_rate", "tail_false_rate", "tail_miss_rate",
+            "identity_error_rate"]
+    print("\n" + "\n".join(f"  {k:22s} {summary[k]:.4f}" for k in show))
+    print(f"  tip visibility toggles / 100 pairs {temporal['tip_presence_toggles_per_100_pairs']:.2f} "
+          f"(GT {temporal['tip_gt_visibility_toggles_per_100_pairs']:.2f}), identity episodes / 1000 frames "
+          f"{temporal['identity_episodes_per_1000_frames']:.2f}")
+    if diagnostics:
+        print(f"\n== {split} heatmap diagnostics ==")
+        heatmap_diagnostics(model, build_loader(cfg, ds, shuffle=False), device)
+    print(f"wrote {out_eval or ''} {out_seq or ''}")
     return summary
 
 
@@ -168,7 +178,7 @@ def heatmap_diagnostics(model, loader, device, n_separation: int = 8) -> None:
     model.eval()
     peaks, shown = [], 0
     for batch in loader:
-        _, heatmap_logits = model(batch["image"].to(device))
+        _, heatmap_logits, _ = model(batch["image"].to(device))
         coords, _, max_vals = decode_heatmap(heatmap_logits, presence_thresh=0.0)
         peaks.append(max_vals.cpu().numpy())
         for i in range(coords.shape[0]):
@@ -182,32 +192,22 @@ def heatmap_diagnostics(model, loader, device, n_separation: int = 8) -> None:
         print(f"  {name} peak confidence: mean {peaks[:, k].mean():.3f}  median {np.median(peaks[:, k]):.3f}")
 
 
+def checkpoint_path(cfg, arg) -> Path:
+    return Path(arg or cfg.checkpoint or Path(cfg.output_dir) / "best_model.pt")
+
+
 def main():
     parser = config_parser(__doc__)
     parser.add_argument("--checkpoint", default=None)
     parser.add_argument("--split", default="test", choices=["train", "val", "test"])
-    parser.add_argument("--out", default=None, help="Results directory.")
+    parser.add_argument("--out", default=None, help="results root (default output_dir)")
+    parser.add_argument("--no-figures", action="store_true")
     parser.add_argument("--diagnostics", action="store_true")
     args = parser.parse_args()
     cfg = Config.load(args.config, args.overrides)
-
-    device = resolve_device(cfg.device)
-    ckpt_path = Path(args.checkpoint or Path(cfg.output_dir) / "best_model.pt")
-    out_dir = Path(args.out or Path(cfg.output_dir) / f"{args.split}_eval")
-
-    model = build_model(cfg, pretrained=False)
-    info = load_checkpoint(ckpt_path, model, map_location=device)
-    model.to(device)
-    print(f"loaded {ckpt_path}" + (f" (epoch {info['epoch']}, val_score {info['val_score']:.4f})"
-                                   if "epoch" in info else ""))
-
-    loader = build_loader(cfg, build_dataset(cfg, args.split, augment=False), shuffle=False,
-                          pin_memory=device.type == "cuda")
-    evaluate(model, loader, out_dir, device, img_size=cfg.img_size, presence_thresh=cfg.presence_thresh,
-             px_err_target=cfg.px_err_target, n_qualitative=cfg.n_qualitative, n_best_worst=cfg.n_best_worst)
-    if args.diagnostics:
-        print(f"\n== {args.split} heatmap diagnostics ==")
-        heatmap_diagnostics(model, loader, device)
+    root = Path(args.out or cfg.output_dir)
+    run_evaluation(cfg, args.split, checkpoint_path(cfg, args.checkpoint), root / f"{args.split}_eval",
+                   root / f"{args.split}_sequences", figures=not args.no_figures, diagnostics=args.diagnostics)
 
 
 if __name__ == "__main__":

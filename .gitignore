@@ -13,3 +13,9 @@ wheels/
 outputs/
 
 *.bak
+
+# Local configs (machine paths, data lists): see configs/example_*.yaml
+configs/local/
+
+# Split JSONs (absolute data paths, sequence names): rebuild with scripts/make_splits.py
+splits/

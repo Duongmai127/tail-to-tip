@@ -4,6 +4,8 @@ Annotation I/O, albumentations transforms, NeedleDataset and DataLoaders.
 Split JSONs are lists of:
     {"video_name", "frame_id", "type", "frame_path", "mask_path", "kp_source",
      "tail_coords", "tip_coords", "tail_occluded", "tip_occluded"}
+Splits from scripts/make_splits.py add "centerline_points" (tail -> tip), "centerline_piece_index"
+and "oriented", which NeedleDataset turns into centerline targets when centerline=True.
 """
 
 from __future__ import annotations
@@ -16,6 +18,7 @@ import cv2
 import numpy as np
 import torch
 from albumentations.pytorch import ToTensorV2
+from scipy import ndimage
 from torch.utils.data import DataLoader, Dataset
 
 from .config import worker_init_fn
@@ -39,7 +42,7 @@ def load_annotations(json_path: str | Path, remap: dict[str, str] | None = None)
     if not remap:
         return data
     for ann in data:
-        for key in ("frame_path", "mask_path", "kp_source"):
+        for key in ("frame_path", "mask_path", "raw_mask_path", "kp_source"):
             if ann.get(key):
                 ann[key] = remap_path(ann[key], remap)
     return data
@@ -64,8 +67,10 @@ def keypoint_validity(ann: dict) -> tuple[bool, bool]:
 
 # ---- transforms (albumentations >= 2.0) ----------------------------------------
 def _keypoint_params() -> A.KeypointParams:
-    # Keypoints pushed outside the image by the affine are dropped -> not visible
-    return A.KeypointParams(format="xy", label_fields=["keypoint_labels"], remove_invisible=True)
+    # Keep every keypoint, also those pushed outside the image: the centerline points must
+    # stay in order. NeedleDataset treats points outside the image as not visible, which is
+    # what remove_invisible=True did for tail / tip.
+    return A.KeypointParams(format="xy", label_fields=["keypoint_labels"], remove_invisible=False)
 
 
 def build_transform(cfg, train: bool) -> A.Compose:
@@ -85,28 +90,116 @@ def build_transform(cfg, train: bool) -> A.Compose:
         A.RandomBrightnessContrast(brightness_limit=cfg.brightness_contrast_limit,
                                    contrast_limit=cfg.brightness_contrast_limit,
                                    p=cfg.brightness_contrast_p),
-        A.GaussNoise(p=cfg.gauss_noise_p),
+        A.GaussNoise(std_range=tuple(cfg.gauss_noise_std_range), p=cfg.gauss_noise_p),
         *norm,
     ], keypoint_params=_keypoint_params())
 
 
-# ---- dataset ------------------------------------------------------------------
+# ---- targets --------------------------------------------------------------------
 def generate_gaussian_heatmap(x: float, y: float, height: int, width: int, sigma: float) -> np.ndarray:
     """2D gaussian centred at (x, y) in pixel coords, peak value 1.0."""
     xx, yy = np.meshgrid(np.arange(width, dtype=np.float32), np.arange(height, dtype=np.float32))
     return np.exp(-((xx - x) ** 2 + (yy - y) ** 2) / (2 * sigma ** 2)).astype(np.float32)
 
 
+def render_centerline(points: np.ndarray, piece: np.ndarray, height: int, width: int,
+                      sigma: float, band_px: float) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """
+    Ordered centerline points (pixel coords, tail -> tip) -> targets.
+
+    Segments join consecutive points of the same piece (never across a gap between pieces);
+    segments partly outside the image are clipped.
+
+    Returns
+        heat      [H, W]     gaussian of the distance to the nearest segment, peak 1
+        tangent   [2, H, W]  unit direction (towards the tip) of the nearest segment, on
+                             pixels within band_px of a segment, else 0
+        band      [H, W]     bool, distance to the nearest segment <= band_px
+    """
+    line = np.zeros((height, width), np.uint8)
+    tx = np.zeros((height, width), np.float32)
+    ty = np.zeros((height, width), np.float32)
+    for k in range(len(points) - 1):
+        if piece[k] != piece[k + 1]:
+            continue
+        d = points[k + 1] - points[k]
+        n = float(np.hypot(*d))
+        if n < 1e-6:
+            continue
+        a = tuple(int(v) for v in np.round(points[k] * 16))       # 4 fractional bits (shift=4)
+        b = tuple(int(v) for v in np.round(points[k + 1] * 16))
+        cv2.line(line, a, b, 1, 1, cv2.LINE_8, 4)
+        cv2.line(tx, a, b, float(d[0] / n), 1, cv2.LINE_8, 4)
+        cv2.line(ty, a, b, float(d[1] / n), 1, cv2.LINE_8, 4)
+    if not line.any():
+        return (np.zeros((height, width), np.float32), np.zeros((2, height, width), np.float32),
+                np.zeros((height, width), bool))
+    dist, (iy, ix) = ndimage.distance_transform_edt(line == 0, return_indices=True)
+    heat = np.exp(-dist ** 2 / (2 * sigma ** 2)).astype(np.float32)
+    band = dist <= band_px
+    tangent = np.stack([tx[iy, ix], ty[iy, ix]]) * band
+    return heat, tangent.astype(np.float32), band
+
+
+def false_end_points(pts: np.ndarray, piece: np.ndarray, tail_visible: bool, tip_visible: bool) -> list:
+    """
+    Needle ends that are neither the tail nor the tip, from the ordered (tail -> tip)
+    centerline: both sides of every gap between mask pieces (grasper jaw cuts), and the
+    chain end on the side of a hidden endpoint (where the needle enters tissue). With no
+    endpoint visible both chain ends are hidden ends. Returns a list of (x, y).
+    """
+    n = len(pts)
+    if n == 0:
+        return []
+    out = []
+    for k in range(n - 1):
+        if piece[k] != piece[k + 1]:
+            out += [pts[k], pts[k + 1]]
+    if not tail_visible:
+        out.append(pts[0])
+    if not tip_visible:
+        out.append(pts[-1])
+    return out
+
+
+# ---- dataset ------------------------------------------------------------------
 class NeedleDataset(Dataset):
-    """Returns image, mask [1,H,W], heatmap [2,H,W] (tail, tip), normalized keypoints [4], kp_valid [2]."""
+    """
+    Returns image, mask [1,H,W], heatmap [2,H,W] (tail, tip), normalized keypoints [4], kp_valid [2].
+
+    With centerline=True also (zeros / weight 0 for records without centerline_points):
+        centerline_heatmap [1,H,W]   gaussian (sigma cl_sigma) around the centerline segments
+        direction          [2,H,W]   unit tangent towards the tip, on mask pixels within
+                                     dir_band_px of the centerline
+        direction_weight   [1,H,W]   1 where direction is defined (0 everywhere when the
+                                     frame has no visible keypoint: the order is arbitrary)
+        centerline_points  [P,2]     normalized like keypoints, tail -> tip, zero padded
+        centerline_valid   [P]       1 for real points inside the image
+        centerline_piece   [P]       piece index of each point (-1 = padding)
+        oriented           []        1 if the point order is tail -> tip
+
+    With false_ends=True also
+        false_end_map      [2,H,W]   (tail, tip) gaussians (sigma false_end_sigma) at needle
+                                     ends that are not that keypoint (see false_end_points);
+                                     points within 3 sigma of the channel's own visible
+                                     keypoint are left out
+    """
 
     def __init__(self, json_path, transform=None, img_size: int = 512,
                  tail_sigma: float = 6.0, tip_sigma: float = 3.0,
-                 path_remap: dict[str, str] | None = None):
+                 path_remap: dict[str, str] | None = None, centerline: bool = False,
+                 max_points: int = 20, cl_sigma: float = 2.0, dir_band_px: float = 4.0,
+                 false_ends: bool = False, false_end_sigma: float = 3.0):
         self.data = load_annotations(json_path, path_remap)
         self.transform = transform
         self.img_size = img_size
         self.sigmas = {"tail": tail_sigma, "tip": tip_sigma}
+        self.centerline = centerline
+        self.max_points = max_points
+        self.cl_sigma = cl_sigma
+        self.dir_band_px = dir_band_px
+        self.false_ends = false_ends
+        self.false_end_sigma = false_end_sigma
 
     def __len__(self) -> int:
         return len(self.data)
@@ -121,6 +214,8 @@ class NeedleDataset(Dataset):
         image = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
         mask = (mask > 0).astype(np.uint8)
 
+        # all keypoints go through the transform in one list, in a fixed order:
+        # [tail?, tip?, centerline points...]
         tail_valid, tip_valid = keypoint_validity(ann)
         keypoints, labels = [], []
         if tail_valid:
@@ -129,19 +224,26 @@ class NeedleDataset(Dataset):
         if tip_valid:
             keypoints.append(tuple(ann["tip_coords"]))
             labels.append("tip")
+        need_cl = self.centerline or self.false_ends
+        cl_pts = (ann.get("centerline_points") or [])[:self.max_points] if need_cl else []
+        keypoints += [tuple(p) for p in cl_pts]
+        labels += ["cl"] * len(cl_pts)
 
         if self.transform is not None:
             out = self.transform(image=image, mask=mask, keypoints=keypoints, keypoint_labels=labels)
             image, mask = out["image"], out["mask"]
-            kept = dict(zip(out["keypoint_labels"], out["keypoints"]))
+            moved = np.asarray(out["keypoints"], np.float32).reshape(-1, 2)
         else:
-            kept = dict(zip(labels, keypoints))
+            moved = np.asarray(keypoints, np.float32).reshape(-1, 2)
             image = torch.from_numpy(image).permute(2, 0, 1).float() / 255.0
         if not torch.is_tensor(mask):
             mask = torch.from_numpy(mask)
 
-        # Heatmap channels stay all-zero for keypoints that aren't visible
         H, W = mask.shape[-2:]
+        inside = lambda p: 0 <= p[0] < W and 0 <= p[1] < H
+        kept = {name: moved[i] for i, name in enumerate(labels) if name != "cl" and inside(moved[i])}
+
+        # Heatmap channels stay all-zero for keypoints that aren't visible
         kp = np.zeros(4, dtype=np.float32)
         kp_valid = np.zeros(2, dtype=np.float32)
         heatmap = np.zeros((2, H, W), dtype=np.float32)
@@ -152,13 +254,60 @@ class NeedleDataset(Dataset):
                 kp_valid[k] = 1.0
                 heatmap[k] = generate_gaussian_heatmap(x, y, H, W, self.sigmas[name])
 
-        return {
+        sample = {
             "image": image,
             "mask": mask.unsqueeze(0).float(),
             "heatmap": torch.from_numpy(heatmap),
             "keypoints": torch.from_numpy(kp),
             "kp_valid": torch.from_numpy(kp_valid),
             "frame_path": ann["frame_path"],
+        }
+        cl_moved = moved[len(labels) - len(cl_pts):]
+        if self.centerline:
+            sample.update(self._centerline_targets(ann, cl_moved, mask, H, W))
+        if self.false_ends:
+            piece = np.asarray((ann.get("centerline_piece_index") or [0] * len(cl_moved))[:len(cl_moved)])
+            fe = np.zeros((2, H, W), dtype=np.float32)
+            for q in false_end_points(cl_moved, piece, tail_valid, tip_valid):
+                if not (0 <= q[0] < W and 0 <= q[1] < H):
+                    continue
+                g = None
+                for k, name in enumerate(("tail", "tip")):
+                    if name in kept and np.hypot(*(q - kept[name])) < 3 * self.false_end_sigma:
+                        continue                      # too close to this channel's own keypoint
+                    if g is None:
+                        g = generate_gaussian_heatmap(q[0], q[1], H, W, self.false_end_sigma)
+                    np.maximum(fe[k], g, out=fe[k])
+            sample["false_end_map"] = torch.from_numpy(fe)
+        return sample
+
+    def _centerline_targets(self, ann: dict, pts: np.ndarray, mask: torch.Tensor, H: int, W: int) -> dict:
+        P, n = self.max_points, len(pts)
+        piece = np.asarray((ann.get("centerline_piece_index") or [0] * n)[:n], np.int64)
+        oriented = bool(ann.get("oriented", False)) and n > 0
+        if n >= 2:
+            heat, tangent, band = render_centerline(pts, piece, H, W, self.cl_sigma, self.dir_band_px)
+        else:
+            heat, tangent, band = (np.zeros((H, W), np.float32), np.zeros((2, H, W), np.float32),
+                                   np.zeros((H, W), bool))
+        weight = (band & (mask.numpy() > 0) & oriented).astype(np.float32)
+        tangent = tangent * weight
+
+        pts_out = np.zeros((P, 2), np.float32)
+        valid = np.zeros(P, np.float32)
+        piece_out = np.full(P, -1, np.int64)
+        if n:
+            pts_out[:n] = pts / self.img_size
+            valid[:n] = [(0 <= x < W and 0 <= y < H) for x, y in pts]
+            piece_out[:n] = piece
+        return {
+            "centerline_heatmap": torch.from_numpy(heat).unsqueeze(0),
+            "direction": torch.from_numpy(tangent),
+            "direction_weight": torch.from_numpy(weight).unsqueeze(0),
+            "centerline_points": torch.from_numpy(pts_out),
+            "centerline_valid": torch.from_numpy(valid),
+            "centerline_piece": torch.from_numpy(piece_out),
+            "oriented": torch.tensor(float(oriented)),
         }
 
 
@@ -168,7 +317,10 @@ def build_dataset(cfg, split: str, augment: bool | None = None) -> NeedleDataset
     augment = (split == "train") if augment is None else augment
     return NeedleDataset(json_path, transform=build_transform(cfg, train=augment),
                          img_size=cfg.img_size, tail_sigma=cfg.tail_sigma, tip_sigma=cfg.tip_sigma,
-                         path_remap=cfg.path_remap)
+                         path_remap=cfg.path_remap, centerline=cfg.centerline_targets,
+                         max_points=cfg.max_centerline_points, cl_sigma=cfg.cl_sigma,
+                         dir_band_px=cfg.dir_band_px, false_ends=cfg.false_end_weight > 0,
+                         false_end_sigma=cfg.false_end_sigma)
 
 
 def build_loader(cfg, dataset: Dataset, shuffle: bool, pin_memory: bool = True) -> DataLoader:

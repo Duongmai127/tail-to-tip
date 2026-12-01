@@ -67,3 +67,7 @@ presence_head_type: global                 # "local": visibility from features s
 mask_gate: none                            # evaluation only: none | student | teacher
 mask_gate_thresh: 0.5
 endpoint_gate_px: 0.0                      # evaluation only: e.g. 8 (px of a 512-px input)
+
+# ---- speed only (same model): +38 % train throughput on an A40 ----
+channels_last: true
+cudnn_benchmark: true

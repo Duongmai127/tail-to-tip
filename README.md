@@ -11,6 +11,8 @@ src/curved_needle_tracking/
   config.py        all settings (dataclass); YAML + --set overrides
   dataset.py       split JSON -> images, masks, heatmaps, false-end maps (albumentations)
   model.py         U-Net + tail/tip heatmap head (+ optional visibility head)
+  model_necks.py   model_arch: unet_necks: wider last decoder stage, region neck (mask, DINO prior) and
+                   endpoint neck (heatmaps, gets the detached mask), visibility head at the heatmap peaks
   losses.py        Dice+BCE mask, focal heatmap loss, visibility BCE, false-end penalty
   metrics.py       mask metrics (Dice, edge-tolerant Dice, clDice), keypoint PCK / F1, flips
   evaluation.py    one-pass evaluation, visibility decision + temporal smoothing, summaries
@@ -32,6 +34,7 @@ configs/
   example_splits.yaml         sequence-level val / test lists for make_splits.py
   example_ignore_frames.yaml  frame ranges left out of the dataset
   example_dino_prior.yaml     training setup with the DINOv3 foreground prior (= example_train + prior)
+  example_necks.yaml          training setup of the decoder-necks model (= example_train + necks)
   example_dino_viz.yaml       DINO feature analysis
   local/                      your own copies with real paths and sequence names (git-ignored)
 splits/final/               train / val / test JSONs used now

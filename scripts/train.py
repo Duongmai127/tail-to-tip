@@ -33,7 +33,8 @@ def set_train_mode(model, encoder_frozen: bool) -> None:
         model.unet.encoder.eval()
 
 
-def run_epoch(model, loader, loss_fn, device, *, optimizer=None, scaler=None,
+def run_epoch(model, loader, loss_fn, device, *, optimizer=None, scaler=None, forward=None,
+              channels_last: bool = False,
               encoder_frozen: bool = False, reg_scale: float = 0.0, use_amp: bool = False,
               img_size: int = 512, presence_thresh: float = 0.5, near_px: float = 15.0,
               presence_from_head: bool = False, peak_thresh=None, scale: float = 1.0,
@@ -55,6 +56,8 @@ def run_epoch(model, loader, loss_fn, device, *, optimizer=None, scaler=None,
 
     for batch in tqdm(loader, desc="train" if train else "val", leave=False):
         image = batch["image"].to(device, non_blocking=nb)
+        if channels_last:
+            image = image.contiguous(memory_format=torch.channels_last)
         mask_gt = batch["mask"].to(device, non_blocking=nb)
         heatmap_gt = batch["heatmap"].to(device, non_blocking=nb)
         kp_gt = batch["keypoints"].to(device, non_blocking=nb)
@@ -65,7 +68,7 @@ def run_epoch(model, loader, loss_fn, device, *, optimizer=None, scaler=None,
 
         with torch.set_grad_enabled(train):
             with autocast(device, use_amp):
-                mask_logits, heatmap_logits, presence_logits, prior_logits = model(image, return_prior=True)
+                mask_logits, heatmap_logits, presence_logits, prior_logits = (forward or model)(image, return_prior=True)
                 loss, logs = loss_fn(mask_logits, heatmap_logits, mask_gt, heatmap_gt,
                                      kp_valid=kp_valid_gt, reg_scale=reg_scale,
                                      presence_logits=presence_logits, false_end_map=fe_map,
@@ -131,11 +134,19 @@ def fit(cfg: Config) -> Path:
     print(f"device={device} amp={use_amp} output_dir={out_dir}")
 
     pin = device.type == "cuda"
-    train_loader = build_loader(cfg, build_dataset(cfg, "train"), shuffle=True, pin_memory=pin)
-    val_loader = build_loader(cfg, build_dataset(cfg, "val"), shuffle=False, pin_memory=pin)
-    print(f"train: {len(train_loader.dataset)} samples, val: {len(val_loader.dataset)} samples")
+    train_loader = build_loader(cfg, build_dataset(cfg, "train", frame_stride=cfg.frame_stride), shuffle=True,
+                                pin_memory=pin)
+    val_loader = build_loader(cfg, build_dataset(cfg, "val", frame_stride=cfg.frame_stride), shuffle=False,
+                              pin_memory=pin)
+    print(f"train: {len(train_loader.dataset)} samples, val: {len(val_loader.dataset)} samples"
+          + (f" (every {cfg.frame_stride}th frame per video)" if cfg.frame_stride > 1 else ""))
 
+    torch.backends.cudnn.benchmark = cfg.cudnn_benchmark
     model = build_model(cfg).to(device)
+    if cfg.channels_last:
+        model = model.to(memory_format=torch.channels_last)
+    # the compiled wrapper shares parameters with `model`; checkpoints are saved from `model`
+    forward = torch.compile(model) if cfg.compile_model else model
     set_encoder_trainable(model, cfg.freeze_encoder_epochs <= 0)
     loss_fn = NeedleLoss(cfg)
     optimizer = optim.AdamW(model.parameters(), lr=cfg.lr, weight_decay=cfg.weight_decay)
@@ -160,7 +171,7 @@ def fit(cfg: Config) -> Path:
         encoder_frozen = epoch < cfg.freeze_encoder_epochs
         reg_scale = ellipse_reg_scale(epoch, cfg)
 
-        common = dict(use_amp=use_amp, img_size=cfg.img_size,
+        common = dict(use_amp=use_amp, img_size=cfg.img_size, forward=forward, channels_last=cfg.channels_last,
                       presence_thresh=cfg.presence_thresh, reg_scale=reg_scale, near_px=cfg.id_near_px,
                       presence_from_head=cfg.presence_source in ("head", "head_and_peak"),
                       peak_thresh=eval_peak_thresh(cfg), scale=cfg.metric_ref_size / cfg.img_size,

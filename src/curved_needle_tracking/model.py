@@ -157,8 +157,21 @@ class NeedleModel(nn.Module):
         return mask_logits, heatmap_logits, presence_logits, prior_logits
 
 
-def build_model(cfg, pretrained: bool = True) -> NeedleModel:
-    """pretrained=False skips the ImageNet download (e.g. when loading a checkpoint)."""
+def build_model(cfg, pretrained: bool = True) -> nn.Module:
+    """pretrained=False skips the ImageNet download (e.g. when loading a checkpoint).
+    cfg.model_arch: "unet" (NeedleModel, the baseline) or "unet_necks" (model_necks.NeckNeedleModel)."""
+    arch = getattr(cfg, "model_arch", "unet")
+    if arch == "unet_necks":
+        from .model_necks import NeckNeedleModel
+        return NeckNeedleModel(encoder_name=cfg.encoder_name,
+                               encoder_weights=cfg.encoder_weights if pretrained else None,
+                               decoder_channels=cfg.decoder_channels, kp_hidden_channels=cfg.kp_hidden_channels,
+                               presence_head=cfg.presence_head, presence_head_type=cfg.presence_head_type,
+                               presence_roi=cfg.presence_roi, presence_roi_stride_px=cfg.presence_roi_stride_px,
+                               heatmap_prior=0.01 if cfg.kp_loss == "focal" else None,
+                               prior_head=cfg.dino_prior_head, neck_dilation=cfg.neck_dilation)
+    if arch != "unet":
+        raise ValueError(f"model_arch must be unet / unet_necks, got {arch!r}")
     return NeedleModel(encoder_name=cfg.encoder_name,
                        encoder_weights=cfg.encoder_weights if pretrained else None,
                        kp_hidden_channels=cfg.kp_hidden_channels, presence_head=cfg.presence_head,

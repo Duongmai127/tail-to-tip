@@ -29,7 +29,7 @@ from sklearn.metrics import average_precision_score, roc_auc_score
 from tqdm import tqdm
 
 from curved_needle_tracking.config import seed_everything
-from curved_needle_tracking.dataset import load_annotations
+from curved_needle_tracking.dataset import load_annotations, subsample_frames
 from curved_needle_tracking.dino_teacher import (Teacher, build_bank, load_bank, map_path, needle_map, patch_stats,
                                                  prefetch, save_bank)
 
@@ -70,7 +70,7 @@ def cmd_maps(a):
     t = Teacher(meta["layers"], meta["resolution"], device)
     tau = meta["tau"]
     for j in a.json:
-        anns = load_annotations(j, json.loads(a.path_remap))
+        anns = subsample_frames(load_annotations(j, json.loads(a.path_remap)), a.frame_stride)
         anns = anns[a.shard[0]::a.shard[1]]
         todo = [x for x in anns if a.overwrite or not map_path(a.teacher_dir, x["video_name"], x["frame_id"]).exists()]
         print(f"{j}: shard {a.shard[0]}/{a.shard[1]} {len(anns)} frames, {len(todo)} to compute")
@@ -121,6 +121,8 @@ def main():
     m.add_argument("--json", nargs="+", required=True)
     m.add_argument("--shard", nargs=2, type=int, default=[0, 1], metavar=("I", "N"))
     m.add_argument("--overwrite", action="store_true")
+    m.add_argument("--frame-stride", type=int, default=1,
+                   help="only every n-th frame of each video (match the training config's frame_stride)")
     for p in (b, m):
         p.add_argument("--teacher-dir", required=True)
         p.add_argument("--path-remap", default="{}", help='JSON, e.g. {"/old": "/new"}')

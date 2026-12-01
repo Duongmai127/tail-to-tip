@@ -68,6 +68,9 @@ class Config:
     dir_band_px: float = 4.0                # direction target on mask pixels this close to the centerline
 
     # ---- model ----
+    model_arch: str = "unet"                # "unet" (model.NeedleModel) | "unet_necks" (model_necks.NeckNeedleModel)
+    decoder_channels: list[int] = field(default_factory=lambda: [256, 128, 64, 32, 16])   # unet_necks only
+    neck_dilation: int = 2                  # unet_necks: dilation of the endpoint neck's second conv
     encoder_name: str = "resnet34"
     encoder_weights: str | None = "imagenet"   # null in YAML = random init
     kp_hidden_channels: int = 64
@@ -136,12 +139,20 @@ class Config:
     ell_detach_conic_for_kp: bool = True
 
     # ---- training ----
+    frame_stride: int = 1                   # train.py only: keep every n-th eligible frame of each video (in frame
+                                            # order) in the train AND val loaders; evaluate.py always uses all frames
     epochs: int = 60
     lr: float = 1e-4
     weight_decay: float = 0.05
     freeze_encoder_epochs: int = 5
     early_stop_patience: int = 15
     amp: bool = True                        # CUDA only
+    # speed (no effect on the model): measured on an A40, 768 px, batch 16, AMP, unet_necks:
+    # 15.9 img/s -> 22.0 with channels_last + cudnn_benchmark -> 24.6 with compile_model
+    channels_last: bool = False             # NHWC memory format for model and inputs (train + evaluation)
+    cudnn_benchmark: bool = False           # let cuDNN pick the fastest conv algorithms (fixed input size)
+    compile_model: bool = False             # torch.compile the training forward (~75 s warm-up, recompiles
+                                            # once for the last partial batch and for eval mode)
     device: str = "auto"                    # auto | cuda | cuda:1 | mps | cpu
     seed: int = 29
     use_wandb: bool = False

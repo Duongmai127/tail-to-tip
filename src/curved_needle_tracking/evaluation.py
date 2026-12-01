@@ -66,9 +66,13 @@ def skeleton_endpoints(mask: np.ndarray, min_area: float) -> np.ndarray:
 
 # ---- model + one pass ------------------------------------------------------------------
 def load_model(cfg, checkpoint, device):
+    torch.backends.cudnn.benchmark = getattr(cfg, "cudnn_benchmark", False)
     model = build_model(cfg, pretrained=False)
     info = load_checkpoint(checkpoint, model, map_location=device)
-    return model.to(device).eval(), info
+    model = model.to(device).eval()
+    if getattr(cfg, "channels_last", False):
+        model = model.to(memory_format=torch.channels_last)
+    return model, info
 
 
 @torch.no_grad()
@@ -95,6 +99,8 @@ def predict_frames(model, cfg, split: str, device) -> tuple[pd.DataFrame, object
     rows, i0 = [], 0
     for batch in tqdm(loader, desc=f"{split} frames"):
         image = batch["image"].to(device)
+        if getattr(cfg, "channels_last", False):
+            image = image.contiguous(memory_format=torch.channels_last)
         with torch.autocast("cuda", enabled=cfg.amp and device.type == "cuda"):
             mask_l, heat_l, pres_l, prior_l = model(image, return_prior=True)
         removed = np.zeros(len(image), np.int64)

@@ -164,6 +164,19 @@ def false_end_points(pts: np.ndarray, piece: np.ndarray, tail_visible: bool, tip
     return out
 
 
+def subsample_frames(data: list[dict], stride: int) -> list[dict]:
+    """Every stride-th record of each video, in frame order (stride 1 = unchanged, original order)."""
+    if stride <= 1:
+        return data
+    by_video: dict[str, list[dict]] = {}
+    for ann in data:
+        by_video.setdefault(ann["video_name"], []).append(ann)
+    out = []
+    for anns in by_video.values():
+        out += sorted(anns, key=lambda a: int(a["frame_id"]))[::stride]
+    return out
+
+
 # ---- dataset ------------------------------------------------------------------
 class NeedleDataset(Dataset):
     """
@@ -196,8 +209,8 @@ class NeedleDataset(Dataset):
                  path_remap: dict[str, str] | None = None, centerline: bool = False,
                  max_points: int = 20, cl_sigma: float = 2.0, dir_band_px: float = 4.0,
                  false_ends: bool = False, false_end_sigma: float = 3.0,
-                 teacher_dir: str | None = None):
-        self.data = load_annotations(json_path, path_remap)
+                 teacher_dir: str | None = None, frame_stride: int = 1):
+        self.data = subsample_frames(load_annotations(json_path, path_remap), frame_stride)
         self.teacher_dir = teacher_dir
         self.transform = transform
         self.img_size = img_size
@@ -333,8 +346,9 @@ class NeedleDataset(Dataset):
         }
 
 
-def build_dataset(cfg, split: str, augment: bool | None = None) -> NeedleDataset:
-    """split in {"train", "val", "test"}; augmentation defaults to on for train only."""
+def build_dataset(cfg, split: str, augment: bool | None = None, frame_stride: int = 1) -> NeedleDataset:
+    """split in {"train", "val", "test"}; augmentation defaults to on for train only.
+    frame_stride > 1 keeps every n-th frame of each video (train.py passes cfg.frame_stride)."""
     json_path = {"train": cfg.train_json, "val": cfg.val_json, "test": cfg.test_json}[split]
     augment = (split == "train") if augment is None else augment
     return NeedleDataset(json_path, transform=build_transform(cfg, train=augment),
@@ -342,7 +356,8 @@ def build_dataset(cfg, split: str, augment: bool | None = None) -> NeedleDataset
                          path_remap=cfg.path_remap, centerline=cfg.centerline_targets,
                          max_points=cfg.max_centerline_points, cl_sigma=cfg.cl_sigma,
                          dir_band_px=cfg.dir_band_px, false_ends=cfg.false_end_weight > 0,
-                         false_end_sigma=cfg.false_end_sigma, teacher_dir=cfg.dino_teacher_dir)
+                         false_end_sigma=cfg.false_end_sigma, teacher_dir=cfg.dino_teacher_dir,
+                         frame_stride=frame_stride)
 
 
 def build_loader(cfg, dataset: Dataset, shuffle: bool, pin_memory: bool = True) -> DataLoader:

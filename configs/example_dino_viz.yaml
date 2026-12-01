@@ -1,0 +1,37 @@
+# DINO patch-feature analysis of the needle (no training). Copy to configs/local/ and edit:
+#     cp configs/example_dino_viz.yaml configs/local/dino_viz.yaml
+#     python -m curved_needle_tracking.dino_viz all --config configs/local/dino_viz.yaml
+# Steps: select, extract, prototypes, visualize, metrics (each reruns from the cache).
+# Any field of src/curved_needle_tracking/dino_viz/config.py can be set here or with --set key=value.
+
+# ---- data ----
+splits: [splits/eligible/train.json, splits/eligible/val.json, splits/eligible/test.json]
+path_remap: {}
+videos: null                     # e.g. ["5-29/ch_suture_1", "5-29/trachea_1"] for a pilot run
+frames_per_video: 10             # evenly spaced, preferring frames with >= min_needle_patches
+out_dir: outputs/dino_viz
+
+# ---- models / features ----
+models: [dinov3_vitl16, dinov2_vitl14_reg]
+resolution: 896                  # long side; 896x896 for 1080x1080 frames (56x56 / 64x64 patches)
+layers: {}                       # e.g. {dinov3_vitl16: [6, 12, 18, 24]}; default 4 evenly spaced incl. last
+n_auto_layers: 4
+apply_final_norm: true
+amp: false
+
+# ---- labels ----
+needle_cov_thresh: 0.3
+min_needle_patches: 5
+
+# ---- prototypes ----
+k_needle: 4
+k_background: 8
+bg_samples_per_frame: 256
+trim_frac: 0.1
+trim_iters: 2
+
+# ---- figures ----
+viz_frames_per_video: 3
+query_frames_per_video: 1
+
+seed: 0

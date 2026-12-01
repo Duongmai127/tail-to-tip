@@ -77,8 +77,10 @@ def build_transform(cfg, train: bool) -> A.Compose:
     resize = A.Resize(cfg.img_size, cfg.img_size, interpolation=cv2.INTER_LINEAR,
                       mask_interpolation=cv2.INTER_NEAREST)
     norm = [A.Normalize(mean=IMAGENET_MEAN, std=IMAGENET_STD), ToTensorV2()]
+    # the DINO prior map (already upsampled to the frame size) follows the geometric transforms like a mask
+    extra = {"additional_targets": {"prior": "mask"}} if getattr(cfg, "dino_teacher_dir", None) else {}
     if not train:
-        return A.Compose([resize, *norm], keypoint_params=_keypoint_params())
+        return A.Compose([resize, *norm], keypoint_params=_keypoint_params(), **extra)
     t = cfg.translate_percent
     return A.Compose([
         resize,
@@ -92,7 +94,7 @@ def build_transform(cfg, train: bool) -> A.Compose:
                                    p=cfg.brightness_contrast_p),
         A.GaussNoise(std_range=tuple(cfg.gauss_noise_std_range), p=cfg.gauss_noise_p),
         *norm,
-    ], keypoint_params=_keypoint_params())
+    ], keypoint_params=_keypoint_params(), **extra)
 
 
 # ---- targets --------------------------------------------------------------------
@@ -178,6 +180,10 @@ class NeedleDataset(Dataset):
         centerline_piece   [P]       piece index of each point (-1 = padding)
         oriented           []        1 if the point order is tail -> tip
 
+    With teacher_dir set also
+        dino_prior         [1,H,W]   DINOv3 S_needle map (see dino_teacher.py), transformed like the mask
+        dino_prior_valid   []        0 if the frame has no teacher map (then dino_prior is all 0)
+
     With false_ends=True also
         false_end_map      [2,H,W]   (tail, tip) gaussians (sigma false_end_sigma) at needle
                                      ends that are not that keypoint (see false_end_points);
@@ -189,8 +195,10 @@ class NeedleDataset(Dataset):
                  tail_sigma: float = 6.0, tip_sigma: float = 3.0,
                  path_remap: dict[str, str] | None = None, centerline: bool = False,
                  max_points: int = 20, cl_sigma: float = 2.0, dir_band_px: float = 4.0,
-                 false_ends: bool = False, false_end_sigma: float = 3.0):
+                 false_ends: bool = False, false_end_sigma: float = 3.0,
+                 teacher_dir: str | None = None):
         self.data = load_annotations(json_path, path_remap)
+        self.teacher_dir = teacher_dir
         self.transform = transform
         self.img_size = img_size
         self.sigmas = {"tail": tail_sigma, "tip": tip_sigma}
@@ -229,13 +237,23 @@ class NeedleDataset(Dataset):
         keypoints += [tuple(p) for p in cl_pts]
         labels += ["cl"] * len(cl_pts)
 
+        extra, prior_ok = {}, False
+        if self.teacher_dir:
+            from .dino_teacher import load_map
+            S = load_map(self.teacher_dir, ann["video_name"], ann["frame_id"])
+            prior_ok = S is not None
+            S = np.zeros((2, 2), np.float32) if S is None else S
+            extra["prior"] = cv2.resize(S, (image.shape[1], image.shape[0]), interpolation=cv2.INTER_LINEAR)
+
         if self.transform is not None:
-            out = self.transform(image=image, mask=mask, keypoints=keypoints, keypoint_labels=labels)
+            out = self.transform(image=image, mask=mask, keypoints=keypoints, keypoint_labels=labels, **extra)
             image, mask = out["image"], out["mask"]
+            prior = out.get("prior")
             moved = np.asarray(out["keypoints"], np.float32).reshape(-1, 2)
         else:
             moved = np.asarray(keypoints, np.float32).reshape(-1, 2)
             image = torch.from_numpy(image).permute(2, 0, 1).float() / 255.0
+            prior = extra.get("prior")
         if not torch.is_tensor(mask):
             mask = torch.from_numpy(mask)
 
@@ -262,6 +280,10 @@ class NeedleDataset(Dataset):
             "kp_valid": torch.from_numpy(kp_valid),
             "frame_path": ann["frame_path"],
         }
+        if self.teacher_dir:
+            prior = torch.as_tensor(np.asarray(prior), dtype=torch.float32).reshape(1, H, W)
+            sample["dino_prior"] = prior
+            sample["dino_prior_valid"] = torch.tensor(float(prior_ok))
         cl_moved = moved[len(labels) - len(cl_pts):]
         if self.centerline:
             sample.update(self._centerline_targets(ann, cl_moved, mask, H, W))
@@ -320,7 +342,7 @@ def build_dataset(cfg, split: str, augment: bool | None = None) -> NeedleDataset
                          path_remap=cfg.path_remap, centerline=cfg.centerline_targets,
                          max_points=cfg.max_centerline_points, cl_sigma=cfg.cl_sigma,
                          dir_band_px=cfg.dir_band_px, false_ends=cfg.false_end_weight > 0,
-                         false_end_sigma=cfg.false_end_sigma)
+                         false_end_sigma=cfg.false_end_sigma, teacher_dir=cfg.dino_teacher_dir)
 
 
 def build_loader(cfg, dataset: Dataset, shuffle: bool, pin_memory: bool = True) -> DataLoader:

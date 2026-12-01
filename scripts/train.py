@@ -47,7 +47,7 @@ def run_epoch(model, loader, loss_fn, device, *, optimizer=None, scaler=None,
         model.eval()
 
     sums = dict(loss=0.0, dice=0.0, presence_acc=0.0, ell_shape=0.0, ell_kp=0.0,
-                loss_seg=0.0, loss_kp=0.0, loss_presence=0.0, loss_false_end=0.0)
+                loss_seg=0.0, loss_kp=0.0, loss_presence=0.0, loss_false_end=0.0, loss_distill=0.0)
     px_err_sum, px_err_batches, n_batches = 0.0, 0, 0
     nb = device.type == "cuda"
     endpoint = None if train else EndpointStats(img_size, presence_thresh, near_px, peak_thresh, scale, kp_tol)
@@ -60,13 +60,16 @@ def run_epoch(model, loader, loss_fn, device, *, optimizer=None, scaler=None,
         kp_gt = batch["keypoints"].to(device, non_blocking=nb)
         kp_valid_gt = batch["kp_valid"].to(device, non_blocking=nb)
         fe_map = batch["false_end_map"].to(device, non_blocking=nb) if "false_end_map" in batch else None
+        prior_gt = batch["dino_prior"].to(device, non_blocking=nb) if "dino_prior" in batch else None
+        prior_ok = batch["dino_prior_valid"].to(device, non_blocking=nb) if "dino_prior" in batch else None
 
         with torch.set_grad_enabled(train):
             with autocast(device, use_amp):
-                mask_logits, heatmap_logits, presence_logits = model(image)
+                mask_logits, heatmap_logits, presence_logits, prior_logits = model(image, return_prior=True)
                 loss, logs = loss_fn(mask_logits, heatmap_logits, mask_gt, heatmap_gt,
                                      kp_valid=kp_valid_gt, reg_scale=reg_scale,
-                                     presence_logits=presence_logits, false_end_map=fe_map)
+                                     presence_logits=presence_logits, false_end_map=fe_map,
+                                     prior_logits=prior_logits, dino_prior=prior_gt, dino_prior_valid=prior_ok)
             if train:
                 optimizer.zero_grad(set_to_none=True)
                 scaler.scale(loss).backward()
@@ -88,6 +91,7 @@ def run_epoch(model, loader, loss_fn, device, *, optimizer=None, scaler=None,
         sums["loss_kp"] += logs["loss_kp_heatmap"]
         sums["loss_presence"] += logs["loss_presence"]
         sums["loss_false_end"] += logs["loss_false_end"]
+        sums["loss_distill"] += logs["loss_distill"]
         if not np.isnan(kpm["mean_px_err"]):
             px_err_sum += kpm["mean_px_err"]
             px_err_batches += 1
@@ -103,7 +107,7 @@ def run_epoch(model, loader, loss_fn, device, *, optimizer=None, scaler=None,
 
 def _fmt(m: dict) -> str:
     s = (f"loss={m['loss']:.4f} (seg {m['loss_seg']:.3f} kp {m['loss_kp']:.4f} pres {m['loss_presence']:.3f} "
-         f"fe {m['loss_false_end']:.3f}) dice={m['dice']:.4f} presence_acc={m['presence_acc']:.4f} "
+         f"fe {m['loss_false_end']:.3f} distill {m['loss_distill']:.3f}) dice={m['dice']:.4f} presence_acc={m['presence_acc']:.4f} "
          f"px_err={m['mean_px_err']:.2f}")
     if "flip_rate" in m:
         s += (f"\n         flip={m['flip_rate']:.4f} id_err={m['identity_error_rate']:.4f} "

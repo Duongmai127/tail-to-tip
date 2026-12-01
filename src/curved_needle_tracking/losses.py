@@ -8,6 +8,7 @@ ellipse regularizer.
           + w_pres * L_presence                    BCE of the visibility logits (if the head exists)
           + w_fe   * L_false_end                   -log(1 - p) of the heatmaps at false ends
           + s(epoch) * (w_shape * L_ell_shape + w_ellkp * L_ell_kp)     ellipse regularizer
+          + w_dino * L_distill                     BCE(prior head, DINOv3 S_needle) on frames with a teacher map
 """
 
 from __future__ import annotations
@@ -60,6 +61,30 @@ def false_end_loss(heatmap_logits, false_end_map):
     return (w * -F.logsigmoid(-heatmap_logits.float())).sum() / total
 
 
+def distill_loss(prior_logits, target, valid=None, mask_gt=None, gt_union: bool = False,
+                 neg_thresh: float = 0.0, neg_weight: float = 1.0):
+    """
+    Soft-target BCE between the prior head and the teacher map, averaged over frames that have one.
+    gt_union: target = max(teacher, GT mask), so needle the teacher misses (specular flares, the
+    stent video) is never pushed down. neg_weight: pixels where the teacher is confident background
+    (< neg_thresh) AND the GT is background (thread, stent struts, jaw edges) weigh neg_weight.
+    """
+    t = target.float()
+    w = torch.ones_like(t)
+    if mask_gt is not None:
+        g = mask_gt.float()
+        if gt_union:
+            t = torch.maximum(t, g)
+        if neg_weight != 1.0:
+            w = torch.where((target.float() < neg_thresh) & (g < 0.5), torch.full_like(w, neg_weight), w)
+    bce = F.binary_cross_entropy_with_logits(prior_logits.float(), t, reduction="none")
+    per = (w * bce).sum(dim=(1, 2, 3)) / w.sum(dim=(1, 2, 3))
+    if valid is None:
+        return per.mean()
+    v = valid.float()
+    return (per * v).sum() / v.sum().clamp_min(1)
+
+
 def ellipse_reg_scale(epoch: int, cfg) -> float:
     """0 before ell_start_epoch, then a linear ramp up to 1 over ell_ramp_epochs."""
     if epoch < cfg.ell_start_epoch:
@@ -77,7 +102,8 @@ class NeedleLoss(nn.Module):
         self.bce = nn.BCEWithLogitsLoss()
 
     def forward(self, mask_logits, heatmap_logits, mask_gt, heatmap_gt,
-                kp_valid=None, reg_scale: float = 0.0, presence_logits=None, false_end_map=None):
+                kp_valid=None, reg_scale: float = 0.0, presence_logits=None, false_end_map=None,
+                prior_logits=None, dino_prior=None, dino_prior_valid=None):
         c = self.cfg
         loss_seg = self.dice(mask_logits, mask_gt) + self.bce(mask_logits, mask_gt)
         if c.kp_loss == "focal":
@@ -88,7 +114,7 @@ class NeedleLoss(nn.Module):
             total = loss_seg + c.kp_heatmap_weight * loss_kp
 
         logs = {"loss_seg": loss_seg.item(), "loss_kp_heatmap": loss_kp.item(),
-                "loss_presence": 0.0, "loss_false_end": 0.0,
+                "loss_presence": 0.0, "loss_false_end": 0.0, "loss_distill": 0.0,
                 "loss_ell_shape": 0.0, "loss_ell_kp": 0.0, "ell_n_valid": 0}
 
         if presence_logits is not None and kp_valid is not None:
@@ -100,6 +126,12 @@ class NeedleLoss(nn.Module):
             loss_fe = false_end_loss(heatmap_logits, false_end_map)
             total = total + c.false_end_weight * loss_fe
             logs["loss_false_end"] = loss_fe.item()
+
+        if c.dino_distill_weight > 0 and prior_logits is not None and dino_prior is not None:
+            loss_d = distill_loss(prior_logits, dino_prior, dino_prior_valid, mask_gt, c.dino_distill_gt_union,
+                                  c.dino_distill_neg_thresh, c.dino_distill_neg_weight)
+            total = total + c.dino_distill_weight * loss_d
+            logs["loss_distill"] = loss_d.item()
 
         # Skipped entirely while the scale is 0 (no extra compute)
         if reg_scale > 0 and kp_valid is not None:

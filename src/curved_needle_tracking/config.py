@@ -83,6 +83,12 @@ class Config:
     focal_beta: float = 4.0                 # down-weights negatives near a GT peak: (1 - gt)^beta
     presence_head: bool = False             # per-keypoint visibility logits from the deepest encoder features
     presence_weight: float = 1.0            # BCE weight of the visibility head
+    presence_head_type: str = "global"      # "global": pooled deepest encoder features |
+                                            # "local": + a roi x roi grid sampled around each predicted heatmap
+                                            # peak from the decoder output and the stride-8 encoder features,
+                                            # + the peak logit (sees the candidate endpoint's appearance)
+    presence_roi: int = 5
+    presence_roi_stride_px: float = 6.0     # grid spacing in input pixels (5 x 6 px = 30 px window at 768)
     presence_source: str = "heatmap"        # what decides "visible" at eval: "heatmap" peak > presence_thresh,
                                             # "head": sigmoid(head) > presence_thresh, or "head_and_peak":
                                             # head as above AND heatmap peak > peak_thresh[tail, tip]
@@ -99,6 +105,21 @@ class Config:
     checkpoint: str | None = None           # evaluation: checkpoint to load (default <output_dir>/best_model.pt)
     false_end_weight: float = 0.0           # penalty on tail / tip heatmaps at false ends (0 = off)
     false_end_sigma: float = 3.0            # gaussian sigma (px at img_size) of a false end
+
+    # ---- DINOv3 foreground prior (see dino_teacher.py, scripts/dino_teacher.py) ----
+    dino_teacher_dir: str | None = None     # <dir>/maps/<video>/<frame>.npy S_needle maps; None = off
+    dino_prior_head: bool = False           # 1-channel head on the decoder that predicts S_needle (student prior)
+    dino_distill_weight: float = 0.0        # BCE(prior head, S_needle) weight (0 = no distillation)
+    dino_distill_gt_union: bool = True      # target = max(S_needle, GT mask): never push GT needle pixels down
+    dino_distill_neg_thresh: float = 0.2    # teacher-confident background: S_needle < this AND GT background ...
+    dino_distill_neg_weight: float = 4.0    # ... gets this BCE weight (thread / stent / jaw rejection); else 1
+    # evaluation-time gating (no effect on training)
+    mask_gate: str = "none"                 # "none" | "student" (prior head) | "teacher" (S_needle maps):
+                                            # drop predicted mask components whose mean gate value < mask_gate_thresh
+    mask_gate_thresh: float = 0.5
+    endpoint_gate_px: float = 0.0           # > 0: a tail / tip is "present" only if its heatmap peak lies within
+                                            # this many ref px of a skeleton endpoint of the (gated) predicted mask
+    endpoint_min_area_px: float = 20.0      # mask components smaller than this (ref px^2) have no endpoints
 
     # ---- ellipse regularizer (see ellipse_regularizer.py) ----
     ell_shape_weight: float = 0.05          # predicted mask pixels should lie on one ellipse

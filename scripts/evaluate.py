@@ -31,7 +31,8 @@ from matplotlib.figure import Figure  # OO API: works headless, no pyplot state
 
 from curved_needle_tracking.config import Config, config_parser, resolve_device
 from curved_needle_tracking.dataset import IMAGENET_MEAN, IMAGENET_STD, build_loader
-from curved_needle_tracking.evaluation import (add_endpoint_errors, decide_visibility, frame_summary, load_model,
+from curved_needle_tracking.evaluation import (add_endpoint_errors, decide_visibility, frame_summary, gate_mask,
+                                               load_model,
                                                per_sequence, predict_frames, rule_name, smoothing_sweep,
                                                temporal_summary, threshold_sweep)
 from curved_needle_tracking.metrics import KP_NAMES, decode_heatmap
@@ -101,7 +102,11 @@ def draw_figures(model, ds, df, cfg, device, out_dir: Path) -> None:
             r = df.loc[i]
             sample = ds[int(r["idx"])]
             with torch.no_grad():
-                mask_l, _, _ = model(sample["image"][None].to(device))
+                mask_l, _, _, prior_l = model(sample["image"][None].to(device), return_prior=True)
+            if cfg.mask_gate == "student":
+                mask_l, _ = gate_mask(mask_l, torch.sigmoid(prior_l.float()), cfg.mask_gate_thresh)
+            elif cfg.mask_gate == "teacher":
+                mask_l, _ = gate_mask(mask_l, sample["dino_prior"][None].to(device), cfg.mask_gate_thresh)
             coords = torch.tensor([[r[f"{k}_pred_x"] * s, r[f"{k}_pred_y"] * s] for k in KP_NAMES])
             record = {"image": sample["image"], "mask_gt": sample["mask"], "frame_path": r["frame_path"],
                       "pred_mask": (torch.sigmoid(mask_l[0].float()) > 0.5).float().cpu(),

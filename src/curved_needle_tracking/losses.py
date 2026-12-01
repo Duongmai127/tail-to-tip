@@ -5,7 +5,8 @@ ellipse regularizer.
     total = L_seg                                  Dice + BCE on the needle mask
           + w_kp   * L_kp                          "mse": weighted MSE (baseline)
                                                    "focal": CenterNet focal loss
-          + w_pres * L_presence                    BCE of the visibility logits (if the head exists)
+          + w_pres * L_presence                    BCE of the visibility logits (if the head exists), targets
+                                                   optionally label-smoothed (presence_label_smoothing)
           + w_fe   * L_false_end                   -log(1 - p) of the heatmaps at false ends
           + s(epoch) * (w_shape * L_ell_shape + w_ellkp * L_ell_kp)     ellipse regularizer
           + w_dino * L_distill                     BCE(prior head, DINOv3 S_needle) on frames with a teacher map
@@ -118,7 +119,9 @@ class NeedleLoss(nn.Module):
                 "loss_ell_shape": 0.0, "loss_ell_kp": 0.0, "ell_n_valid": 0}
 
         if presence_logits is not None and kp_valid is not None:
-            loss_pres = F.binary_cross_entropy_with_logits(presence_logits.float(), kp_valid.float())
+            eps = getattr(c, "presence_label_smoothing", 0.0)
+            target = kp_valid.float() * (1 - eps) + 0.5 * eps          # 0/1 -> eps/2 / 1 - eps/2
+            loss_pres = F.binary_cross_entropy_with_logits(presence_logits.float(), target)
             total = total + c.presence_weight * loss_pres
             logs["loss_presence"] = loss_pres.item()
 

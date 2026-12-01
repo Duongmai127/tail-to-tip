@@ -92,6 +92,8 @@ class Config:
                                             # + the peak logit (sees the candidate endpoint's appearance)
     presence_roi: int = 5
     presence_roi_stride_px: float = 6.0     # grid spacing in input pixels (5 x 6 px = 30 px window at 768)
+    presence_dropout: float = 0.1           # dropout before the visibility logits (global and local head)
+    presence_label_smoothing: float = 0.0   # visibility BCE targets 0/1 -> eps/2 / 1-eps/2 (e.g. 0.05)
     presence_source: str = "heatmap"        # what decides "visible" at eval: "heatmap" peak > presence_thresh,
                                             # "head": sigmoid(head) > presence_thresh, or "head_and_peak":
                                             # head as above AND heatmap peak > peak_thresh[tail, tip]

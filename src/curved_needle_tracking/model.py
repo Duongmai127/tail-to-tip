@@ -52,10 +52,10 @@ class PresenceHead(nn.Module):
     buried?), so it is decided here rather than by thresholding the heatmap peak.
     """
 
-    def __init__(self, in_channels: int, hidden: int = 128):
+    def __init__(self, in_channels: int, hidden: int = 128, dropout: float = 0.1):
         super().__init__()
         self.mlp = nn.Sequential(nn.Linear(2 * in_channels, hidden), nn.ReLU(inplace=True),
-                                 nn.Dropout(0.1), nn.Linear(hidden, 2))
+                                 nn.Dropout(dropout), nn.Linear(hidden, 2))
 
     def forward(self, f):
         return self.mlp(torch.cat([f.mean(dim=(2, 3)), f.amax(dim=(2, 3))], dim=1))
@@ -70,14 +70,14 @@ class LocalPresenceHead(nn.Module):
     """
 
     def __init__(self, deep_channels: int, roi_channels: list[int], roi: int = 5, stride_px: float = 6.0,
-                 hidden: int = 128):
+                 hidden: int = 128, dropout: float = 0.1):
         super().__init__()
         self.roi, self.stride_px = roi, stride_px
         n_local = sum(roi_channels) * roi * roi + 1
         self.local = nn.ModuleList([nn.Sequential(nn.LayerNorm(n_local), nn.Linear(n_local, hidden),
                                                   nn.ReLU(inplace=True)) for _ in range(2)])
         self.glob = nn.Sequential(nn.Linear(2 * deep_channels, hidden), nn.ReLU(inplace=True))
-        self.out = nn.ModuleList([nn.Sequential(nn.Dropout(0.1), nn.Linear(2 * hidden, 1)) for _ in range(2)])
+        self.out = nn.ModuleList([nn.Sequential(nn.Dropout(dropout), nn.Linear(2 * hidden, 1)) for _ in range(2)])
 
     def forward(self, deep, roi_feats, heatmap_logits):
         B, K, H, W = heatmap_logits.shape
@@ -109,7 +109,8 @@ class NeedleModel(nn.Module):
     def __init__(self, encoder_name: str = "resnet34", encoder_weights: str | None = "imagenet",
                  kp_hidden_channels: int = 64, presence_head: bool = False,
                  heatmap_prior: float | None = None, prior_head: bool = False,
-                 presence_head_type: str = "global", presence_roi: int = 5, presence_roi_stride_px: float = 6.0):
+                 presence_head_type: str = "global", presence_roi: int = 5, presence_roi_stride_px: float = 6.0,
+                 presence_dropout: float = 0.1):
         super().__init__()
         self.unet = smp.Unet(encoder_name=encoder_name, encoder_weights=encoder_weights,
                              in_channels=3, classes=1, activation=None)
@@ -131,9 +132,9 @@ class NeedleModel(nn.Module):
             self.presence_head = None
         elif self.presence_local:
             self.presence_head = LocalPresenceHead(deepest_channels, [decoder_channels, s8_channels],
-                                                   presence_roi, presence_roi_stride_px)
+                                                   presence_roi, presence_roi_stride_px, dropout=presence_dropout)
         else:
-            self.presence_head = PresenceHead(deepest_channels)
+            self.presence_head = PresenceHead(deepest_channels, dropout=presence_dropout)
         # student copy of the DINOv3 needle-likelihood map S_needle (distilled; no DINO at inference)
         self.prior_head = nn.Sequential(
             nn.Conv2d(decoder_channels, 32, kernel_size=3, padding=1), nn.ReLU(inplace=True),
@@ -169,7 +170,8 @@ def build_model(cfg, pretrained: bool = True) -> nn.Module:
                                presence_head=cfg.presence_head, presence_head_type=cfg.presence_head_type,
                                presence_roi=cfg.presence_roi, presence_roi_stride_px=cfg.presence_roi_stride_px,
                                heatmap_prior=0.01 if cfg.kp_loss == "focal" else None,
-                               prior_head=cfg.dino_prior_head, neck_dilation=cfg.neck_dilation)
+                               prior_head=cfg.dino_prior_head, neck_dilation=cfg.neck_dilation,
+                               presence_dropout=cfg.presence_dropout)
     if arch != "unet":
         raise ValueError(f"model_arch must be unet / unet_necks, got {arch!r}")
     return NeedleModel(encoder_name=cfg.encoder_name,
@@ -177,7 +179,8 @@ def build_model(cfg, pretrained: bool = True) -> nn.Module:
                        kp_hidden_channels=cfg.kp_hidden_channels, presence_head=cfg.presence_head,
                        heatmap_prior=0.01 if cfg.kp_loss == "focal" else None,
                        prior_head=cfg.dino_prior_head, presence_head_type=cfg.presence_head_type,
-                       presence_roi=cfg.presence_roi, presence_roi_stride_px=cfg.presence_roi_stride_px)
+                       presence_roi=cfg.presence_roi, presence_roi_stride_px=cfg.presence_roi_stride_px,
+                       presence_dropout=cfg.presence_dropout)
 
 
 def set_encoder_trainable(model: NeedleModel, trainable: bool) -> None:

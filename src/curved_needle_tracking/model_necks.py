@@ -55,7 +55,7 @@ class NeckNeedleModel(nn.Module):
                  decoder_channels=(256, 128, 64, 32, 32), kp_hidden_channels: int = 64,
                  presence_head: bool = True, presence_head_type: str = "local", presence_roi: int = 7,
                  presence_roi_stride_px: float = 4.0, heatmap_prior: float | None = None,
-                 prior_head: bool = False, neck_dilation: int = 2):
+                 prior_head: bool = False, neck_dilation: int = 2, presence_dropout: float = 0.1):
         super().__init__()
         self.unet = smp.Unet(encoder_name=encoder_name, encoder_weights=encoder_weights, in_channels=3,
                              classes=1, activation=None, decoder_channels=tuple(decoder_channels))
@@ -79,9 +79,10 @@ class NeckNeedleModel(nn.Module):
         if not presence_head:
             self.presence_head = None
         elif self.presence_local:
-            self.presence_head = LocalPresenceHead(deepest, [c, s8_channels], presence_roi, presence_roi_stride_px)
+            self.presence_head = LocalPresenceHead(deepest, [c, s8_channels], presence_roi, presence_roi_stride_px,
+                                                   dropout=presence_dropout)
         else:
-            self.presence_head = PresenceHead(deepest)
+            self.presence_head = PresenceHead(deepest, dropout=presence_dropout)
 
     def forward(self, x, return_prior: bool = False):
         """(mask, heatmap, presence) logits; with return_prior=True also the prior logits (or None)."""

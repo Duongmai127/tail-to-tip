@@ -40,7 +40,8 @@ SMOKE=${SMOKE:-0}
 
 [[ -f "$BASE" ]] || { echo "missing $BASE (cp configs/example_polyline.yaml $BASE, then set path_remap)"; exit 1; }
 export CUDA_VISIBLE_DEVICES=$GPU PYTHONUNBUFFERED=1
-NAME=${APPROACH}_s${SEED}$([[ $SMOKE == 1 ]] && echo _smoke)
+NAME=${APPROACH}_s${SEED}
+if [[ $SMOKE == 1 ]]; then NAME=${NAME}_smoke; fi
 OUT=$ROOT/$NAME
 mkdir -p "$OUT"
 EVAL_SET=(presence_source=heatmap presence_thresh=0.3 visibility_smoothing=majority majority_window=5

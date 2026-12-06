@@ -299,8 +299,34 @@ step 7 works on them after `rclone copy eric-gdrive:needle_runs/polyline outputs
 - **Frame cache:** the training frames are resized to 768 px once and stored as BMP on the local disk
   (about 10 GB). It gives the same pixels and labels as resizing on the fly; the scaled points
   differ by float rounding (< 1e-4 px).
-- **Private repo:** add a GitHub token as the Colab secret `GH_TOKEN`.
+- **Code:** taken from `needle_code.tar` in the Drive dataset folder when it exists, else cloned from
+  GitHub, which for a private repo needs a token in the Colab secret `GH_TOKEN`. Refresh the tar after each
+  commit with the `git archive` command at the top of the script.
 - **Disconnects:** `train.py` cannot resume, so an interrupted run restarts from scratch.
+
+## External baselines
+
+Both are trained on the same frames (768 px, `splits/eligible_pieces`, every 2nd frame) and scored
+by the same evaluation (`scripts/evaluate.py`, val of `splits/final_pieces`). Run either from one
+Colab cell, [colab_baselines.py](../../colab_baselines.py) (`approach = "nnunet"` or `"hrnet"`).
+Results go to `needle_runs/polyline/<approach>_s<seed>/`, next to the arms.
+
+| Entry | What | Question |
+|---|---|---|
+| `nnunet:post` | nnU-Net 2D ([scripts/baseline_nnunet.py](../../scripts/baseline_nnunet.py)) with 4 classes: background, needle, tail disk, tip disk (radius 9 / 6 px). Its probabilities stand in for the mask (1 - P(background)) and the tail / tip heatmaps, then the usual post-processing | Is mask + post-processing only weak because our U-Net is? |
+| `hrnet:poly` | HRNet-W32 ([scripts/baseline_hrnet.py](../../scripts/baseline_hrnet.py)): the 16 ordered points as 16 heatmaps (stride 4), as in human-pose estimation. A break goes where consecutive points are > 3× the median spacing apart; no end types | Does a standard fixed-keypoint model do the ordered shaft as well? |
+
+- **Training budget:** nnU-Net uses `nnUNetTrainer_100epochs` (100 × 250 iterations, its own
+  augmentation, checkpoint with the best validation Dice). HRNet uses 40 epochs and the repo's
+  augmentation, keeping the checkpoint with the lowest validation point error.
+- **What each one is scored on:** HRNet has no mask or tail / tip output, so only its `poly_*`
+  columns mean anything.
+- **Compare:**
+
+```bash
+uv run python scripts/compare_polyline_val.py --root outputs/polyline \
+    --runs baseline:post E2:poly nnunet:post hrnet:poly --ref baseline:post
+```
 
 ## Decision rules (fixed before the runs)
 

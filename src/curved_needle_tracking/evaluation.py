@@ -106,7 +106,8 @@ def predict_frames(model, cfg, split: str, device) -> tuple[pd.DataFrame, object
         if aux.get("poly") is not None:
             poly = aux["poly"]
             pP = poly["points"][-1].float().cpu().numpy()
-            pB, pE = poly["breaks"].float().cpu().numpy(), poly["ends"].float().cpu().numpy()
+            pB = poly["breaks"].float().cpu().numpy()
+            pE = poly["ends"].float().cpu().numpy() if poly.get("ends") is not None else None   # None: no end types
         elif aux.get("field") is not None:                 # fields only (arm E1): decode without learning
             pP, pB = np.zeros((len(image), K, 2)), np.full((len(image), K - 1), -10.0)
             pP[:] = np.nan

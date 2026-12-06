@@ -11,9 +11,12 @@
 #     needle_data.tar           frames + raw masks + keypoints.json   -> data/
 #     needle_masks.tar          filtered masks (<= 3 pieces)          -> masks_filtered/
 #     needle_splits_pieces.tar  splits/{eligible,final}_pieces/*.json (dense centerline pieces)
-# and the code: the repo is cloned from GitHub (CFG["repo_url"], CFG["branch"]). For a private
-# repo, add a GitHub token as a Colab secret (key icon on the left) named CFG["github_token_secret"]
-# with notebook access on.
+#     needle_code.tar           the code (CFG["code_tar"]), from the repo root:
+#         git archive --format=tar -o /tmp/needle_code.tar HEAD && git rev-parse --short HEAD > /tmp/COMMIT \
+#           && tar rf /tmp/needle_code.tar -C /tmp COMMIT \
+#           && rclone copy /tmp/needle_code.tar eric-gdrive:surturing_perception/needle-dataset/
+# Without that tar the repo is cloned from GitHub (CFG["repo_url"], CFG["branch"]); for a private
+# repo that needs a GitHub token as a Colab secret (key icon) named CFG["github_token_secret"].
 #
 # Results (on Drive, survive a disconnect): CFG["runs_dir"]/<arm>_s<seed>/
 #     best_model.pt, last_model.pt, history.csv, config.yaml, train.log
@@ -49,7 +52,8 @@ CFG = dict(
     arm="E2",  # "baseline" (mask + tail/tip heatmaps) | "E2" (+ shaft fields + polyline head) | "E1" | "E4"
     seed=29,
     epochs=40,
-    # ---- code -------------------------------------------------------------------------
+    # ---- code: the tar on Drive if it exists (no GitHub access needed), else a git clone ----
+    code_tar="needle_code.tar",  # in drive_tars; made with `git archive` (docs/ordered_shaft/README.md)
     repo_url="https://github.com/ALISS-ARPAH/suture-needle-tracking-training.git",
     branch="ordered-shaft",
     github_token_secret="GH_TOKEN",  # Colab secret with a GitHub token ("" = public repo, no token)
@@ -103,6 +107,19 @@ def mount_drive(cfg):
 
 def get_code(cfg):
     repo = Path(cfg["repo_dir"])
+    code_tar = Path(cfg["drive_tars"]) / cfg["code_tar"] if cfg["code_tar"] else None
+    if code_tar is not None and code_tar.exists():  # no GitHub access needed
+        shutil.rmtree(repo, ignore_errors=True)
+        repo.mkdir(parents=True)
+        with tarfile.open(code_tar) as tf:
+            try:
+                tf.extractall(repo, filter="data")
+            except TypeError:
+                tf.extractall(repo)
+        stamp = time.strftime("%Y-%m-%d %H:%M", time.localtime(code_tar.stat().st_mtime))
+        commit = (repo / "COMMIT").read_text().strip() if (repo / "COMMIT").exists() else "?"
+        print(f"code: {code_tar.name} (uploaded {stamp}, commit {commit})")
+        return repo
     url = cfg["repo_url"]
     if cfg["github_token_secret"]:
         try:

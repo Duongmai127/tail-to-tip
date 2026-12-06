@@ -29,6 +29,8 @@ scripts/
   train.py  evaluate.py                       training, evaluation (+ figures)
   launch_polyline.sh                          trains + evaluates the study arms over GPUs and seeds
   ../colab_train.py                           one arm x one seed on Colab (one cell; see the docs)
+  baseline_nnunet.py  baseline_hrnet.py      external baselines (nnU-Net + post-processing; HRNet ordered points)
+  ../colab_baselines.py                       either baseline on Colab (one cell)
   compare_polyline_val.py  compare_seeds_val.py   multi-seed comparisons with a two-level bootstrap
                                               (ordered shaft + curvature; tail / tip + mask)
   check_polyline_targets.py  bench_latency.py target overlays; inference latency per arm

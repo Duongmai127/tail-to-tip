@@ -107,7 +107,8 @@ def run_epoch(model, loader, loss_fn, device, *, optimizer=None, scaler=None, fo
 
         with torch.set_grad_enabled(train):
             with autocast(device, use_amp):
-                out = (forward or model)(image, return_aux=want_aux)
+                # `forward or model` would call len() on a torch.compile wrapper, which raises
+                out = (forward if forward is not None else model)(image, return_aux=want_aux)
                 mask_logits, heatmap_logits, presence_logits = out[:3]
                 aux = out[3] if want_aux else None
                 loss, logs = loss_fn(mask_logits, heatmap_logits, mask_gt, heatmap_gt, kp_valid=kp_valid_gt,

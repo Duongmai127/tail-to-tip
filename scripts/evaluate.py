@@ -133,9 +133,11 @@ def draw_figures(model, ds, df, cfg, device, out_dir: Path) -> None:
 
 
 def run_evaluation(cfg, split: str, checkpoint: Path, out_eval: Path | None, out_seq: Path | None,
-                   figures: bool = True, diagnostics: bool = False) -> dict:
+                   figures: bool = True, diagnostics: bool = False, model=None) -> dict:
+    """model: an already built model (external baselines, scripts/baseline_*.py) instead of loading
+    `checkpoint` into the repo's NeedleModel; called as model(image, return_aux) like NeedleModel."""
     device = resolve_device(cfg.device)
-    model, info = load_model(cfg, checkpoint, device)
+    model, info = (model, {}) if model is not None else load_model(cfg, checkpoint, device)
     print(f"loaded {checkpoint}" + (f" (epoch {info['epoch']})" if "epoch" in info else ""))
     raw, ds = predict_frames(model, cfg, split, device)
     print(f"visibility: {rule_name(cfg, raw['tip_presence_prob'].notna().any(), 'tip_end_prob' in raw)}")

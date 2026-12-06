@@ -102,10 +102,31 @@ def build_transform(cfg, train: bool) -> A.Compose:
 
 
 # ---- targets --------------------------------------------------------------------
+def _zero_radius(sigma: float) -> int:
+    """Distance beyond which exp(-d^2 / (2 sigma^2)) is exactly 0 in float32 (exponent < -110)."""
+    return int(np.ceil(sigma * np.sqrt(220.0))) + 1
+
+
+def gaussian_window(x: float, y: float, height: int, width: int, sigma: float):
+    """The non-zero window of a 2D gaussian centred at (x, y), peak 1.0: (values [h,w] float32,
+    (row slice, col slice)), or None. Outside the window the float32 value is exactly 0, so pasting it
+    into zeros gives the same array as evaluating every pixel, ~10x faster."""
+    r = _zero_radius(sigma)
+    x0, x1 = max(int(np.floor(x)) - r, 0), min(int(np.ceil(x)) + r + 1, width)
+    y0, y1 = max(int(np.floor(y)) - r, 0), min(int(np.ceil(y)) + r + 1, height)
+    if x0 >= x1 or y0 >= y1:
+        return None
+    xx, yy = np.meshgrid(np.arange(x0, x1, dtype=np.float32), np.arange(y0, y1, dtype=np.float32))
+    return np.exp(-((xx - x) ** 2 + (yy - y) ** 2) / (2 * sigma ** 2)), (slice(y0, y1), slice(x0, x1))
+
+
 def generate_gaussian_heatmap(x: float, y: float, height: int, width: int, sigma: float) -> np.ndarray:
     """2D gaussian centred at (x, y) in pixel coords, peak value 1.0."""
-    xx, yy = np.meshgrid(np.arange(width, dtype=np.float32), np.arange(height, dtype=np.float32))
-    return np.exp(-((xx - x) ** 2 + (yy - y) ** 2) / (2 * sigma ** 2)).astype(np.float32)
+    out = np.zeros((height, width), np.float32)
+    g = gaussian_window(x, y, height, width, sigma)
+    if g is not None:
+        out[g[1]] = g[0]
+    return out
 
 
 def render_centerline(points: np.ndarray, piece: np.ndarray, height: int, width: int,
@@ -137,14 +158,23 @@ def render_centerline(points: np.ndarray, piece: np.ndarray, height: int, width:
         cv2.line(line, a, b, 1, 1, cv2.LINE_8, 4)
         cv2.line(tx, a, b, float(d[0] / n), 1, cv2.LINE_8, 4)
         cv2.line(ty, a, b, float(d[1] / n), 1, cv2.LINE_8, 4)
-    if not line.any():
-        return (np.zeros((height, width), np.float32), np.zeros((2, height, width), np.float32),
-                np.zeros((height, width), bool))
-    dist, (iy, ix) = ndimage.distance_transform_edt(line == 0, return_indices=True)
-    heat = np.exp(-dist ** 2 / (2 * sigma ** 2)).astype(np.float32)
-    band = dist <= band_px
-    tangent = np.stack([tx[iy, ix], ty[iy, ix]]) * band
-    return heat, tangent.astype(np.float32), band
+    heat = np.zeros((height, width), np.float32)
+    tangent = np.zeros((2, height, width), np.float32)
+    band = np.zeros((height, width), bool)
+    bx, by, bw, bh = cv2.boundingRect(line)                # box of the drawn pixels
+    if bw == 0 or bh == 0:
+        return heat, tangent, band
+    # distance transform only in that box plus a margin: farther pixels have heat exactly 0 (float32)
+    # and lie outside the band, so the result equals the whole-image transform, several times faster
+    m = max(_zero_radius(sigma), int(np.ceil(band_px)) + 1)
+    y0, y1 = max(by - m, 0), min(by + bh + m, height)
+    x0, x1 = max(bx - m, 0), min(bx + bw + m, width)
+    dist, (iy, ix) = ndimage.distance_transform_edt(line[y0:y1, x0:x1] == 0, return_indices=True)
+    heat[y0:y1, x0:x1] = np.exp(-dist ** 2 / (2 * sigma ** 2))
+    b = dist <= band_px
+    band[y0:y1, x0:x1] = b
+    tangent[:, y0:y1, x0:x1] = np.stack([tx[y0:y1, x0:x1][iy, ix], ty[y0:y1, x0:x1][iy, ix]]) * b
+    return heat, tangent, band
 
 
 def false_end_points(pts: np.ndarray, piece: np.ndarray, tail_visible: bool, tip_visible: bool) -> list:
@@ -297,7 +327,9 @@ class NeedleDataset(Dataset):
                 x, y = kept[name]
                 kp[2 * k], kp[2 * k + 1] = x / self.img_size, y / self.img_size
                 kp_valid[k] = 1.0
-                heatmap[k] = generate_gaussian_heatmap(x, y, H, W, self.sigmas[name])
+                g = gaussian_window(x, y, H, W, self.sigmas[name])
+                if g is not None:
+                    heatmap[k][g[1]] = g[0]
 
         sample = {
             "image": image,
@@ -318,13 +350,14 @@ class NeedleDataset(Dataset):
             for q in false_end_points(cl_moved, piece, tail_valid, tip_valid):
                 if not (0 <= q[0] < W and 0 <= q[1] < H):
                     continue
-                g = None
+                g = None                                  # window of q's gaussian, computed once
                 for k, name in enumerate(("tail", "tip")):
                     if name in kept and np.hypot(*(q - kept[name])) < 3 * self.false_end_sigma:
                         continue                      # too close to this channel's own keypoint
                     if g is None:
-                        g = generate_gaussian_heatmap(q[0], q[1], H, W, self.false_end_sigma)
-                    np.maximum(fe[k], g, out=fe[k])
+                        g = gaussian_window(q[0], q[1], H, W, self.false_end_sigma)
+                    if g is not None:
+                        np.maximum(fe[k][g[1]], g[0], out=fe[k][g[1]])
             sample["false_end_map"] = torch.from_numpy(fe)
         return sample
 

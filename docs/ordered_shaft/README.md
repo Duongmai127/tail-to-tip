@@ -289,6 +289,19 @@ for r in baseline_s29 E2_s29; do
 done
 ```
 
+**Colab: one arm × one seed.** [colab_train.py](../../colab_train.py) is a single Colab cell that clones
+this branch, installs the pinned packages, unpacks the three Drive tars (`needle_data.tar`,
+`needle_masks.tar`, `needle_splits_pieces.tar`), then runs `scripts/train.py` and `scripts/evaluate.py`
+with this base config and the launcher's arm overrides and evaluation settings. Set `arm` and `seed`
+in its `CFG`. Results go to `MyDrive/needle_runs/polyline/<arm>_s<seed>/` in the launcher's layout, so
+step 7 works on them after `rclone copy eric-gdrive:needle_runs/polyline outputs/polyline`.
+- **GPU:** E2 needs about 18 GB at batch 16, so use an L4 or A100 runtime.
+- **Frame cache:** the training frames are resized to 768 px once and stored as BMP on the local disk
+  (about 10 GB). It gives the same pixels and labels as resizing on the fly; the scaled points
+  differ by float rounding (< 1e-4 px).
+- **Private repo:** add a GitHub token as the Colab secret `GH_TOKEN`.
+- **Disconnects:** `train.py` cannot resume, so an interrupted run restarts from scratch.
+
 ## Decision rules (fixed before the runs)
 
 - **A dedicated architecture is better** if `E2:poly` (or `E1:poly` / `E4:poly`) beats

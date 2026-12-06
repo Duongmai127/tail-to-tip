@@ -24,6 +24,8 @@ Per frame:
   6. n = clip(round(visible length / --spacing) + 1, --min-points, --max-points) points,
      evenly spaced by arc length over the pieces, never in a gap; the first and last points
      are the chain ends.
+  7. with --piece-step > 0 also the cut pieces of step 5 as dense polylines ("pieces"); unlike
+     the points, they keep the exact ends of every piece (the edges of grasper / tissue gaps).
 
     python scripts/sample_centerline_points.py \
         --eligible outputs/mask_pieces/eligible_frames.json --out outputs/centerline_points
@@ -45,7 +47,6 @@ import argparse
 import csv
 import json
 import random
-import sys
 from collections import Counter, defaultdict
 from multiprocessing import Pool
 from pathlib import Path
@@ -56,7 +57,8 @@ from tqdm import tqdm
 
 from curved_needle_tracking import frame_ignore
 from select_mask_pieces import keep_pieces
-from curved_needle_tracking.skeleton import THINNING, longest_paths, skeletonize, smooth
+from curved_needle_tracking.skeleton import (THINNING, Chain, arclen, fill_holes, longest_paths, resample_step,
+                                             sample, skeletonize, smooth)
 from curved_needle_tracking.skeleton import chain as chain_pieces
 
 KPS = ("tail", "tip")
@@ -65,80 +67,6 @@ TAIL_C, TIP_C = (0, 255, 255), (255, 255, 0)
 
 
 # ---- geometry ---------------------------------------------------------------------------
-def arclen(p: np.ndarray) -> np.ndarray:
-    return np.concatenate([[0.0], np.cumsum(np.linalg.norm(np.diff(p, axis=0), axis=1))])
-
-
-def point_at(p: np.ndarray, s: np.ndarray, t: float) -> np.ndarray:
-    return np.array([np.interp(t, s, p[:, 0]), np.interp(t, s, p[:, 1])])
-
-
-def fill_holes(m: np.ndarray) -> np.ndarray:
-    pad = cv2.copyMakeBorder(m.astype(np.uint8), 1, 1, 1, 1, cv2.BORDER_CONSTANT)
-    outside = pad.copy()
-    cv2.floodFill(outside, None, (0, 0), 1)
-    return ((pad | (1 - outside)) > 0)[1:-1, 1:-1]
-
-
-class Chain:
-    """Ordered polyline pieces with one arc-length parameter s across them (gaps = chords)."""
-
-    def __init__(self, pieces: list[np.ndarray]):
-        self.pieces, self.s0, self.lens = pieces, [], []
-        s = 0.0
-        for k, p in enumerate(pieces):
-            if k:
-                s += float(np.linalg.norm(p[0] - pieces[k - 1][-1]))
-            self.s0.append(s)
-            self.lens.append(arclen(p))
-            s += self.lens[-1][-1]
-        self.total = s
-
-    def project(self, q: np.ndarray) -> tuple[float, float, np.ndarray]:
-        """Nearest point on the pieces -> (s along the chain, distance, the point)."""
-        best = (np.inf, 0.0, q)
-        for p, l, s0 in zip(self.pieces, self.lens, self.s0):
-            if len(p) == 1:
-                d = float(np.linalg.norm(p[0] - q))
-                if d < best[0]:
-                    best = (d, s0, p[0])
-                continue
-            a, v = p[:-1], np.diff(p, axis=0)
-            vv = np.maximum((v ** 2).sum(1), 1e-12)
-            u = np.clip(((q - a) * v).sum(1) / vv, 0.0, 1.0)
-            c = a + u[:, None] * v
-            d = np.linalg.norm(c - q, axis=1)
-            j = int(np.argmin(d))
-            if d[j] < best[0]:
-                best = (float(d[j]), s0 + l[j] + u[j] * np.sqrt(vv[j]), c[j])
-        return best[1], best[0], best[2]
-
-    def cut(self, a: float, b: float) -> list[np.ndarray]:
-        """Pieces restricted to chain parameter [a, b]; pieces outside or cut to < 0.5 px dropped."""
-        out = []
-        for p, l, s0 in zip(self.pieces, self.lens, self.s0):
-            lo, hi = a - s0, b - s0
-            if hi < 0 or lo > l[-1]:
-                continue
-            lo, hi = max(lo, 0.0), min(hi, l[-1])
-            if len(p) == 1:
-                out.append(p.copy())
-            elif hi - lo >= 0.5:
-                out.append(np.vstack([point_at(p, l, lo), p[(l > lo) & (l < hi)], point_at(p, l, hi)]))
-        return out
-
-
-def sample(pieces: list[np.ndarray], n: int) -> tuple[np.ndarray, list[int]]:
-    """n points evenly spaced by arc length over the pieces (never in a gap), ends included."""
-    lens = [arclen(p) for p in pieces]
-    bounds = np.cumsum([0.0] + [l[-1] for l in lens])           # piece starts on the joint scale
-    s = np.linspace(0.0, bounds[-1], n)
-    k = np.clip(np.searchsorted(bounds, s, side="right") - 1, 0, len(pieces) - 1)
-    pts = [point_at(pieces[j], lens[j], t - bounds[j]) if len(pieces[j]) > 1 else pieces[j][0]
-           for j, t in zip(k, s)]
-    return np.asarray(pts), k.tolist()
-
-
 # ---- one frame ----------------------------------------------------------------------------
 def load_mask(e: dict) -> np.ndarray | None:
     fp = e.get("filtered_mask_path")
@@ -214,6 +142,8 @@ def process_frame(e: dict, args) -> dict:
     pts, idx = sample(cut, n)
     rec.update(points=np.round(pts, 2).tolist(), piece_index=idx, n_points=len(pts),
                length_px=round(float(length), 2))
+    if args.piece_step > 0:          # the cut pieces themselves, ends exact (tail -> tip like points)
+        rec["pieces"] = [np.round(resample_step(p, args.piece_step), 2).tolist() for p in cut]
     return rec
 
 
@@ -271,6 +201,9 @@ def main() -> None:
     p.add_argument("--max-points", type=int, default=20)
     p.add_argument("--spacing", type=float, default=12.0,
                    help="target spacing (px) between points; the count is then clipped to [min, max]")
+    p.add_argument("--piece-step", type=float, default=0.0,
+                   help="> 0: also store every visible piece as a polyline with a vertex every ~this many px and "
+                        "both ends exact (record key 'pieces'; scripts/add_centerline_pieces.py adds them to splits)")
     p.add_argument("--smooth-px", type=int, default=3, help="box smoothing half-window along the skeleton")
     p.add_argument("--over-k", type=float, default=1.5, help="overshoot tolerance = over_k * r + over_px")
     p.add_argument("--over-px", type=float, default=2.0)

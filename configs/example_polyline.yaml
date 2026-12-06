@@ -1,0 +1,77 @@
+# Base config of the ordered visible-shaft study (docs/ordered_shaft/README.md): main arm E2.
+# Copy to configs/local/ (git-ignored) and edit the paths:
+#     cp configs/example_polyline.yaml configs/local/polyline768.yaml
+# scripts/launch_polyline.sh trains every arm from this file with --set overrides:
+#     baseline  shaft_fields=false polyline_head=false   (mask + tail / tip heatmaps only)
+#     E1        polyline_head=false                     E4  shaft_fields=false
+#     R1..R4    poly_reg=convex | ellipse | ellipse_strict | convex_ellipse
+# Needs split JSONs with "centerline_pieces" (scripts/sample_centerline_points.py --piece-step 4, then
+# scripts/add_centerline_pieces.py). Any field of src/curved_needle_tracking/config.py can be set here.
+
+# ---- paths ----
+output_dir: outputs/polyline/E2
+train_json: splits/eligible_pieces/train.json
+val_json: splits/eligible_pieces/val.json        # validation during training (checkpoint selection)
+test_json: splits/final_pieces/test.json
+path_remap: {}                                   # the split JSONs hold absolute paths; if the data moved:
+                                                 #   {"/old/prefix/in/the/jsons": "/new/prefix"}
+num_workers: 8
+
+# ---- data / model / loss (the mask + heatmap model) ----
+img_size: 768
+batch_size: 16                                   # ~15-20 GiB GPU memory at 768 px with the shaft heads
+tail_sigma: 9.0                                  # heatmap gaussians, px at img_size
+tip_sigma: 4.5
+encoder_name: resnet34
+encoder_weights: imagenet
+presence_head: true                              # trained; the final rule decides visibility from the heatmap
+kp_loss: focal
+kp_focal_weight: 1.0
+presence_weight: 1.0
+false_end_weight: 1.0
+false_end_sigma: 4.5
+
+# ---- training ----
+epochs: 40
+lr: 1.0e-4
+weight_decay: 0.05
+freeze_encoder_epochs: 5
+early_stop_patience: 1000                        # > epochs: the cosine schedule runs to the end
+frame_stride: 2                                  # every 2nd frame of each video (train and val loaders)
+channels_last: true
+cudnn_benchmark: true
+seed: 29
+select_score: dice_f1                            # same checkpoint rule for every arm (Dice + keypoint F1)
+presence_source: head_and_peak                   # training-time validation only (launcher evaluates with the final rule)
+presence_thresh: 0.5
+peak_thresh: [0.3, 0.3]
+
+# ---- metrics in px of the 768-px input ----
+metric_ref_size: 768
+kp_tol_px: [9.0, 6.0]                            # (tail, tip) radius of a correct keypoint
+id_near_px: 22.5
+poly_tol_px: [5.0, 10.0]                         # curve precision / recall radii (~1 / ~2 needle half-widths)
+poly_break_tol_px: 20.0
+curv_near_px: 10.0                               # curvature scored at predicted vertices this close to the GT
+
+# ---- ordered visible shaft ----
+shaft_fields: true                               # dense centerline heat + tail->tip tangent
+polyline_head: true                              # K ordered points, breaks, end types
+poly_points: 16
+poly_dense_points: 64
+field_heat_weight: 1.0
+field_tangent_weight: 0.5
+poly_pts_weight: 0.05
+poly_curve_weight: 0.05
+poly_break_weight: 0.5
+poly_break_pos_weight: 5.0
+poly_end_weight: 0.5
+poly_break_merge: true                           # decoding: a run of adjacent breaks keeps its strongest one
+poly_reg: none                                   # shape-prior arms: convex | ellipse | ellipse_strict | convex_ellipse
+poly_reg_start_epoch: 10
+poly_reg_ramp_epochs: 5
+
+# ---- mask + heatmap post-processing (evaluation, every arm; post_* columns) ----
+post_decode: true
+post_smooth_px: 2
+post_min_piece_px: 4.0

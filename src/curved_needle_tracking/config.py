@@ -1,10 +1,11 @@
 """
 Settings and shared runtime helpers.
 
-All former notebook globals are fields of `Config`. Defaults match the notebook.
 Every script accepts:
     --config my.yaml          YAML with any subset of the fields below
     --set lr=3e-4 batch_size=16   individual overrides
+Keys of removed features (REMOVED_KEYS) are ignored with a warning, so the config.yaml of older
+runs still loads.
 """
 
 from __future__ import annotations
@@ -13,6 +14,7 @@ import argparse
 import contextlib
 import dataclasses
 import random
+import warnings
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -26,8 +28,7 @@ import yaml
 class Config:
     # ---- paths ----
     data_root: str = "data"                 # <data_root>/<video>/{frames/*.jpg, masks/*.png, keypoints.json}
-    splits_dir: str = "splits"              # prepare_data writes raw/, augmented/, merged/ here
-    augmented_dir: str = "data_augmented"   # rotated frames/masks
+    splits_dir: str = "splits"
     output_dir: str = "outputs/exp1"        # checkpoints, history.csv, eval results
     train_json: str = "splits/merged/train.json"
     val_json: str = "splits/merged/val.json"
@@ -35,15 +36,6 @@ class Config:
     # Prefix rewrites applied to frame/mask paths when JSONs are loaded, e.g.
     # {"/content/data": "/home/me/needle/data"} for JSONs created on Colab.
     path_remap: dict[str, str] = field(default_factory=dict)
-
-    # ---- video-level splits ----
-    split_videos: dict[str, list[str]] = field(default_factory=lambda: {
-        "train": ["trachea_4", "ch_suture1", "suture1", "ch_circlexy_1", "ch_circlexz_1", "ch_figure8_1"],
-        "val": ["ch_ingrasp_rot1", "ch_linearz"],
-        "test": ["ch_chicken_1"],
-    })
-    every_nframes: int = 4                  # train split only
-    force_visible_videos: list[str] = field(default_factory=lambda: ["ch_ingrasp_rot1", "ch_linearz"])
 
     # ---- data ----
     img_size: int = 512
@@ -61,16 +53,12 @@ class Config:
     # (0.2, 0.44), far stronger than the 1.x default this pipeline was written for.
     gauss_noise_std_range: list[float] = field(default_factory=lambda: [0.01, 0.04])
 
-    # ---- centerline targets (need centerline_points in the split JSON, see make_splits.py) ----
-    centerline_targets: bool = False        # also return centerline heatmap, direction field, points
-    max_centerline_points: int = 20         # point lists are padded to this length
-    cl_sigma: float = 2.0                   # centerline heatmap gaussian sigma (px, at img_size)
-    dir_band_px: float = 4.0                # direction target on mask pixels this close to the centerline
+    # ---- centerline (split JSONs from scripts/make_splits.py carry ordered centerline_points) ----
+    max_centerline_points: int = 20         # sparse points used for the false-end targets
+    cl_sigma: float = 2.0                   # shaft-field centerline heat: gaussian sigma (px at img_size)
+    dir_band_px: float = 4.0                # shaft-field tangent target on mask pixels this close to the centerline
 
     # ---- model ----
-    model_arch: str = "unet"                # "unet" (model.NeedleModel) | "unet_necks" (model_necks.NeckNeedleModel)
-    decoder_channels: list[int] = field(default_factory=lambda: [256, 128, 64, 32, 16])   # unet_necks only
-    neck_dilation: int = 2                  # unet_necks: dilation of the endpoint neck's second conv
     encoder_name: str = "resnet34"
     encoder_weights: str | None = "imagenet"   # null in YAML = random init
     kp_hidden_channels: int = 64
@@ -86,17 +74,12 @@ class Config:
     focal_beta: float = 4.0                 # down-weights negatives near a GT peak: (1 - gt)^beta
     presence_head: bool = False             # per-keypoint visibility logits from the deepest encoder features
     presence_weight: float = 1.0            # BCE weight of the visibility head
-    presence_head_type: str = "global"      # "global": pooled deepest encoder features |
-                                            # "local": + a roi x roi grid sampled around each predicted heatmap
-                                            # peak from the decoder output and the stride-8 encoder features,
-                                            # + the peak logit (sees the candidate endpoint's appearance)
-    presence_roi: int = 5
-    presence_roi_stride_px: float = 6.0     # grid spacing in input pixels (5 x 6 px = 30 px window at 768)
-    presence_dropout: float = 0.1           # dropout before the visibility logits (global and local head)
-    presence_label_smoothing: float = 0.0   # visibility BCE targets 0/1 -> eps/2 / 1-eps/2 (e.g. 0.05)
+    presence_dropout: float = 0.1           # dropout before the visibility logits
     presence_source: str = "heatmap"        # what decides "visible" at eval: "heatmap" peak > presence_thresh,
                                             # "head": sigmoid(head) > presence_thresh, or "head_and_peak":
-                                            # head as above AND heatmap peak > peak_thresh[tail, tip]
+                                            # head as above AND heatmap peak > peak_thresh[tail, tip], or
+                                            # "polyline": the polyline end is typed "endpoint" with
+                                            # probability > poly_end_thresh (coordinates stay the heatmap argmax)
     peak_thresh: list[float] = field(default_factory=lambda: [0.3, 0.3])   # (tail, tip), "head_and_peak" only
     # temporal smoothing of the visibility decision along each sequence (evaluation / inference;
     # frames whose numbers are not consecutive start a new stretch)
@@ -111,34 +94,56 @@ class Config:
     false_end_weight: float = 0.0           # penalty on tail / tip heatmaps at false ends (0 = off)
     false_end_sigma: float = 3.0            # gaussian sigma (px at img_size) of a false end
 
-    # ---- DINOv3 foreground prior (see dino_teacher.py, scripts/dino_teacher.py) ----
-    dino_teacher_dir: str | None = None     # <dir>/maps/<video>/<frame>.npy S_needle maps; None = off
-    dino_prior_head: bool = False           # 1-channel head on the decoder that predicts S_needle (student prior)
-    dino_distill_weight: float = 0.0        # BCE(prior head, S_needle) weight (0 = no distillation)
-    dino_distill_gt_union: bool = True      # target = max(S_needle, GT mask): never push GT needle pixels down
-    dino_distill_neg_thresh: float = 0.2    # teacher-confident background: S_needle < this AND GT background ...
-    dino_distill_neg_weight: float = 4.0    # ... gets this BCE weight (thread / stent / jaw rejection); else 1
-    # evaluation-time gating (no effect on training)
-    mask_gate: str = "none"                 # "none" | "student" (prior head) | "teacher" (S_needle maps):
-                                            # drop predicted mask components whose mean gate value < mask_gate_thresh
-    mask_gate_thresh: float = 0.5
-    endpoint_gate_px: float = 0.0           # > 0: a tail / tip is "present" only if its heatmap peak lies within
-                                            # this many ref px of a skeleton endpoint of the (gated) predicted mask
-    endpoint_min_area_px: float = 20.0      # mask components smaller than this (ref px^2) have no endpoints
-
-    # ---- ellipse regularizer (see ellipse_regularizer.py) ----
-    ell_shape_weight: float = 0.05          # predicted mask pixels should lie on one ellipse
-    ell_kp_weight: float = 0.02             # visible tail/tip should lie on that ellipse
-    ell_start_epoch: int = 5                # 0 weight before this epoch...
-    ell_ramp_epochs: int = 5                # ...then a linear ramp to full weight
-    ell_pool: int = 4
-    ell_prob_floor: float = 0.3
-    ell_min_gt_pixels: int = 200
-    ell_min_pred_pixels: int = 20
-    ell_min_sample_dice: float = 0.5        # only regularize samples already roughly right (0 = off)
-    ell_kp_radius: int = 5
-    ell_huber_delta_px: float = 3.0
-    ell_detach_conic_for_kp: bool = True
+    # ---- ordered visible-shaft polyline (see docs/ordered_shaft/README.md, polyline.py) ----
+    # Needs split JSONs with centerline points (dense "centerline_pieces" preferred, see
+    # scripts/add_centerline_pieces.py). Pixel values of the losses are px at img_size.
+    shaft_fields: bool = False              # dense head: centerline heat + tail->tip tangent on the decoder output
+    polyline_head: bool = False             # ordered points (tail side -> tip side), breaks, end types
+    poly_points: int = 16                   # K points; every visible piece gets both its ends
+    poly_dense_points: int = 64             # GT polyline resolution for the curve loss and the metrics
+    poly_min_piece_px: float = 2.0          # visible pieces shorter than this (px at img_size) are dropped
+    field_hidden_channels: int = 32
+    poly_d_model: int = 128
+    poly_layers: int = 3                    # transformer decoder layers (queries <- stride-16 tokens)
+    poly_heads: int = 4
+    poly_refine_steps: int = 2              # local refinement stages after the transformer
+    poly_refine_max_px: float = 8.0         # max shift per refinement stage (px at img_size)
+    poly_dropout: float = 0.1
+    # loss weights
+    field_heat_weight: float = 1.0          # focal loss on the centerline heat
+    field_tangent_weight: float = 0.5       # 1 - cos(pred, GT tangent) on shaft pixels of oriented frames
+    poly_pts_weight: float = 0.05           # per px: Huber distance of each ordered point to its GT point
+    poly_curve_weight: float = 0.05         # per px: two-way point-to-polyline distance (shape, not spacing)
+    poly_break_weight: float = 0.5          # BCE on the break between consecutive points
+    poly_break_pos_weight: float = 5.0
+    poly_end_weight: float = 0.5            # CE on each end's type: endpoint / occluded end / image border
+    poly_huber_px: float = 2.0
+    # shape prior on the predicted points (ablation): none | convex | ellipse | ellipse_strict | convex_ellipse
+    poly_reg: str = "none"
+    poly_reg_convex_weight: float = 1.0     # hinge on turns against the majority turning direction (sin units)
+    poly_reg_ellipse_weight: float = 0.05   # per px beyond the deadband
+    poly_reg_start_epoch: int = 10          # 0 weight before this epoch ...
+    poly_reg_ramp_epochs: int = 5           # ... then a linear ramp to full weight
+    poly_convex_margin_deg: float = 2.0     # turns smaller than this are free (noise, near-straight needles)
+    poly_ell_tau_px: float = 1.0            # relaxed ellipse: deadband = max(tau, GT residual + margin)
+    poly_ell_margin_px: float = 0.5
+    poly_ell_gt_max_resid_px: float = 2.0   # relaxed ellipse: only where the GT points fit an ellipse this well
+    poly_ell_min_turn_deg: float = 20.0     # ... and the visible GT arc turns at least this much,
+    poly_ell_min_chord_px: float = 60.0     # ... or has >= 2 pieces spanning at least this chord
+    # evaluation (px at metric_ref_size)
+    poly_tol_px: list[float] = field(default_factory=lambda: [5.0, 10.0])   # curve precision / recall radii
+    poly_break_tol_px: float = 20.0         # a predicted break counts if its midpoint is this close to a GT gap
+    poly_break_thresh: float = 0.0          # decoding: break where logit > this (ln(poly_break_pos_weight) = P > 0.5
+                                            # after undoing the BCE pos_weight; 0 = the trained logit's sign)
+    poly_break_merge: bool = True           # decoding: a run of adjacent breaks keeps only its strongest one
+    poly_end_thresh: float = 0.5            # presence_source "polyline": endpoint probability above this
+    # mask + heatmap post-processing (evaluation, every model; polyline.decode_mask_heatmaps): the GT
+    # centerline pipeline applied to the predicted mask and the predicted tail / tip -> "post_*" columns
+    post_decode: bool = True
+    post_smooth_px: int = 2                 # box smoothing half-window along the skeleton (px at img_size)
+    post_min_piece_px: float = 4.0          # skeleton pieces shorter than this are dropped (px at img_size)
+    # medial-axis curvature metrics (polyline.curvature_metrics; px at metric_ref_size)
+    curv_near_px: float = 10.0              # a predicted vertex is scored only if it is this close to the GT shaft
 
     # ---- training ----
     frame_stride: int = 1                   # train.py only: keep every n-th eligible frame of each video (in frame
@@ -149,8 +154,7 @@ class Config:
     freeze_encoder_epochs: int = 5
     early_stop_patience: int = 15
     amp: bool = True                        # CUDA only
-    # speed (no effect on the model): measured on an A40, 768 px, batch 16, AMP, unet_necks:
-    # 15.9 img/s -> 22.0 with channels_last + cudnn_benchmark -> 24.6 with compile_model
+    # speed (no effect on the model)
     channels_last: bool = False             # NHWC memory format for model and inputs (train + evaluation)
     cudnn_benchmark: bool = False           # let cuDNN pick the fastest conv algorithms (fixed input size)
     compile_model: bool = False             # torch.compile the training forward (~75 s warm-up, recompiles
@@ -168,7 +172,8 @@ class Config:
     id_near_px: float = 15.0                # endpoint predicted this close (ref px) to the OTHER endpoint = identity error
     kp_tol_px: list[float] = field(default_factory=lambda: [6.0, 4.0])   # (tail, tip) radius (ref px) of a correct keypoint
     select_score: str = "legacy"            # checkpoint selection: "legacy" = Dice + 0.5 presence acc - 0.5 px penalty,
-                                            # "dice_f1" = Dice + mean keypoint F1 (tail, tip)
+                                            # "dice_f1" = Dice + mean keypoint F1 (tail, tip),
+                                            # "dice_f1_poly" = dice_f1 + polyline curve F1 at poly_tol_px[0]
     n_qualitative: int = 20
     n_best_worst: int = 10
 
@@ -196,10 +201,29 @@ class Config:
 
     def update(self, d: dict[str, Any]) -> None:
         names = {f.name for f in dataclasses.fields(self)}
+        dropped = []
         for key, value in d.items():
             if key not in names:
+                if key in REMOVED_KEYS or key.startswith(("dino_", "ell_")):
+                    dropped.append(key)
+                    continue
                 raise KeyError(f"Unknown config key: {key}")
             setattr(self, key, _coerce(getattr(self, key), value, key))
+        if dropped:
+            named = [k for k in dropped if not k.startswith(("dino_", "ell_"))]
+            more = len(dropped) - len(named)
+            warnings.warn(f"ignoring {len(dropped)} config keys of removed features ({', '.join(named)}"
+                          + (f" and {more} dino_* / ell_* keys" if more else "") + ")", stacklevel=3)
+
+
+# keys of removed features (DINO prior / distillation, decoder necks, mask ellipse regularizer, mask /
+# endpoint gating, local visibility head, old split options); old run configs still load
+REMOVED_KEYS = {
+    "augmented_dir", "split_videos", "every_nframes", "force_visible_videos", "centerline_targets",
+    "model_arch", "decoder_channels", "neck_dilation", "presence_head_type", "presence_roi",
+    "presence_roi_stride_px", "presence_label_smoothing", "mask_gate", "mask_gate_thresh", "endpoint_gate_px",
+    "endpoint_min_area_px",
+}
 
 
 def _coerce(current: Any, new: Any, name: str) -> Any:

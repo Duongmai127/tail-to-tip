@@ -1,8 +1,10 @@
 # Example training config. Copy to configs/local/ (git-ignored) and edit the paths:
 #     cp configs/example_train.yaml configs/local/train.yaml
 #     python scripts/train.py --config configs/local/train.yaml
-# Settings of the final model: 768-px input, focal heatmap loss, visibility head, false-end
-# penalty, 40-epoch cosine schedule run to the end, best checkpoint by Dice + keypoint F1.
+# The mask + tail / tip heatmap model alone (no ordered-shaft heads; for the ordered-shaft study use
+# example_polyline.yaml, whose baseline arm is this model trained on the same frames): 768-px input,
+# focal heatmap loss, visibility head, false-end penalty, 40-epoch cosine schedule run to the end, best
+# checkpoint by Dice + keypoint F1.
 # Any field of src/curved_needle_tracking/config.py can be set here or with --set key=value.
 
 # ---- paths ----
@@ -32,7 +34,6 @@ kp_focal_weight: 1.0
 presence_weight: 1.0
 false_end_weight: 1.0                      # penalty on the heatmaps at needle ends that are not tail / tip
 false_end_sigma: 4.5
-ell_start_epoch: 1000                      # ellipse regularizer off
 
 # ---- training ----
 epochs: 40
@@ -47,4 +48,6 @@ select_score: dice_f1                      # Dice + mean keypoint F1
 presence_source: head_and_peak             # visibility = head > presence_thresh and peak > peak_thresh
 presence_thresh: 0.5
 peak_thresh: [0.3, 0.3]                    # (tail, tip)
-kp_tol_px: [6.0, 4.0]                      # (tail, tip) radius of a correct keypoint, px of a 512-px input
+metric_ref_size: 768                       # pixel metrics in px of the 768-px input
+kp_tol_px: [9.0, 6.0]                      # (tail, tip) radius of a correct keypoint
+id_near_px: 22.5

@@ -1,6 +1,6 @@
 """
-PDF for reviewing the labels of selected frames of one sequence, from a run's eval_sequences
-output (per_frame.csv) and the split JSON (frame / mask paths, GT keypoints).
+PDF for reviewing the labels of selected frames of one sequence, from a run's evaluation
+(<run>/<split>_sequences/per_frame.csv of evaluate.py) and the split JSON (frame / mask paths, GT keypoints).
 
     # tips labelled visible that the model calls hidden (e.g. "tip on the tissue surface")
     python scripts/review_frames_pdf.py --run outputs/step1_long768 --seq ch_chicken_2 \

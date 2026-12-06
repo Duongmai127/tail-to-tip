@@ -23,7 +23,7 @@ def dice_score(mask_logits, mask_gt, thresh: float = 0.5, eps: float = 1e-6) -> 
     return ((2 * intersection + eps) / (union + eps)).mean().item()
 
 
-PRESENCE_SOURCES = ("heatmap", "head", "head_and_peak")
+PRESENCE_SOURCES = ("heatmap", "head", "head_and_peak", "polyline")
 
 
 def _presence_source(cfg) -> str:
@@ -35,7 +35,7 @@ def _presence_source(cfg) -> str:
 
 def eval_presence_logits(cfg, presence_logits):
     """The visibility logits to decode with, or None to use the heatmap peak (cfg.presence_source)."""
-    if presence_logits is None or _presence_source(cfg) == "heatmap":
+    if presence_logits is None or _presence_source(cfg) in ("heatmap", "polyline"):
         return None
     return presence_logits
 
@@ -339,7 +339,10 @@ def selection_score(metrics: dict, cfg) -> float:
         return combined_score(metrics, cfg.px_err_target)
     if mode == "dice_f1":
         return metrics["dice"] + metrics.get("kp_f1_mean", 0.0)
-    raise ValueError(f"select_score must be 'legacy' or 'dice_f1', got {mode!r}")
+    if mode == "dice_f1_poly":
+        t = cfg.poly_tol_px[0]
+        return metrics["dice"] + metrics.get("kp_f1_mean", 0.0) + metrics.get(f"poly_curve_f1@{t:g}", 0.0)
+    raise ValueError(f"select_score must be 'legacy', 'dice_f1' or 'dice_f1_poly', got {mode!r}")
 
 
 def eval_composite_score(dice: float, px_err: float, px_err_target: float = 10.0) -> float:

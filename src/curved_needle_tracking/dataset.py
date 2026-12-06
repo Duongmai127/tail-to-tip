@@ -5,7 +5,8 @@ Split JSONs are lists of:
     {"video_name", "frame_id", "type", "frame_path", "mask_path", "kp_source",
      "tail_coords", "tip_coords", "tail_occluded", "tip_occluded"}
 Splits from scripts/make_splits.py add "centerline_points" (tail -> tip), "centerline_piece_index"
-and "oriented", which NeedleDataset turns into centerline targets when centerline=True.
+and "oriented" (false-end targets); scripts/add_centerline_pieces.py adds the dense
+"centerline_pieces" (ordered-shaft targets).
 """
 
 from __future__ import annotations
@@ -22,9 +23,14 @@ from scipy import ndimage
 from torch.utils.data import DataLoader, Dataset
 
 from .config import worker_init_fn
+from .skeleton import arclen, clip_polyline, sample_pieces_with_ends
 
 IMAGENET_MEAN = (0.485, 0.456, 0.406)
 IMAGENET_STD = (0.229, 0.224, 0.225)
+
+# polyline end types (poly_ends targets)
+END_ENDPOINT, END_OCCLUDED, END_BORDER = 0, 1, 2
+END_NAMES = ("endpoint", "occluded", "border")
 
 
 # ---- annotation I/O + path remapping (e.g. JSONs made on Colab) -----------------
@@ -77,10 +83,8 @@ def build_transform(cfg, train: bool) -> A.Compose:
     resize = A.Resize(cfg.img_size, cfg.img_size, interpolation=cv2.INTER_LINEAR,
                       mask_interpolation=cv2.INTER_NEAREST)
     norm = [A.Normalize(mean=IMAGENET_MEAN, std=IMAGENET_STD), ToTensorV2()]
-    # the DINO prior map (already upsampled to the frame size) follows the geometric transforms like a mask
-    extra = {"additional_targets": {"prior": "mask"}} if getattr(cfg, "dino_teacher_dir", None) else {}
     if not train:
-        return A.Compose([resize, *norm], keypoint_params=_keypoint_params(), **extra)
+        return A.Compose([resize, *norm], keypoint_params=_keypoint_params())
     t = cfg.translate_percent
     return A.Compose([
         resize,
@@ -94,7 +98,7 @@ def build_transform(cfg, train: bool) -> A.Compose:
                                    p=cfg.brightness_contrast_p),
         A.GaussNoise(std_range=tuple(cfg.gauss_noise_std_range), p=cfg.gauss_noise_p),
         *norm,
-    ], keypoint_params=_keypoint_params(), **extra)
+    ], keypoint_params=_keypoint_params())
 
 
 # ---- targets --------------------------------------------------------------------
@@ -164,6 +168,17 @@ def false_end_points(pts: np.ndarray, piece: np.ndarray, tail_visible: bool, tip
     return out
 
 
+def label_pieces(ann: dict) -> list:
+    """The record's visible centerline pieces (tail -> tip), original image px: the dense
+    "centerline_pieces" when present, else "centerline_points" split by piece index."""
+    pcs = ann.get("centerline_pieces")
+    if pcs:
+        return [np.asarray(q, np.float64).reshape(-1, 2) for q in pcs if len(q)]
+    pts = np.asarray(ann.get("centerline_points") or [], np.float64).reshape(-1, 2)
+    idx = np.asarray(ann.get("centerline_piece_index") or [0] * len(pts))[:len(pts)]
+    return [pts[idx == j] for j in dict.fromkeys(idx.tolist())]
+
+
 def subsample_frames(data: list[dict], stride: int) -> list[dict]:
     """Every stride-th record of each video, in frame order (stride 1 = unchanged, original order)."""
     if stride <= 1:
@@ -182,20 +197,21 @@ class NeedleDataset(Dataset):
     """
     Returns image, mask [1,H,W], heatmap [2,H,W] (tail, tip), normalized keypoints [4], kp_valid [2].
 
-    With centerline=True also (zeros / weight 0 for records without centerline_points):
-        centerline_heatmap [1,H,W]   gaussian (sigma cl_sigma) around the centerline segments
-        direction          [2,H,W]   unit tangent towards the tip, on mask pixels within
-                                     dir_band_px of the centerline
-        direction_weight   [1,H,W]   1 where direction is defined (0 everywhere when the
-                                     frame has no visible keypoint: the order is arbitrary)
-        centerline_points  [P,2]     normalized like keypoints, tail -> tip, zero padded
-        centerline_valid   [P]       1 for real points inside the image
-        centerline_piece   [P]       piece index of each point (-1 = padding)
-        oriented           []        1 if the point order is tail -> tip
-
-    With teacher_dir set also
-        dino_prior         [1,H,W]   DINOv3 S_needle map (see dino_teacher.py), transformed like the mask
-        dino_prior_valid   []        0 if the frame has no teacher map (then dino_prior is all 0)
+    With polyline_points = K > 0 (ordered visible shaft, see docs/ordered_shaft/README.md) also,
+    built from the dense "centerline_pieces" of the record (else from centerline_points split by
+    piece index), after augmentation and clipped to the image; px at img_size:
+        poly_points        [K,2]     tail side -> tip side; both ends of every visible piece are points
+        poly_breaks        [K-1]     1 where points k and k+1 lie on different pieces (a gap)
+        poly_ends          [2]       type of the first / last point: 0 endpoint (the tail / tip itself),
+                                     1 occluded end (tissue, grasper, label stops), 2 image border
+        poly_valid         []        0 if nothing of the needle is visible (all poly targets then 0)
+        poly_oriented      []        1 if the order is known (a tail or tip is labelled visible)
+        poly_dense         [M,2]     the same pieces with M points (curve loss, metrics)
+        poly_dense_piece   [M]       piece index per dense point (-1 when invalid)
+    and with field_targets=True (shaft-field head) the dense maps drawn from these pieces:
+        centerline_heatmap [1,H,W]   gaussian (sigma cl_sigma) around the visible centerline
+        direction          [2,H,W]   unit tail -> tip tangent on mask pixels within dir_band_px of it
+        direction_weight   [1,H,W]   1 where direction is defined (0 on frames without a known order)
 
     With false_ends=True also
         false_end_map      [2,H,W]   (tail, tip) gaussians (sigma false_end_sigma) at needle
@@ -206,21 +222,23 @@ class NeedleDataset(Dataset):
 
     def __init__(self, json_path, transform=None, img_size: int = 512,
                  tail_sigma: float = 6.0, tip_sigma: float = 3.0,
-                 path_remap: dict[str, str] | None = None, centerline: bool = False,
-                 max_points: int = 20, cl_sigma: float = 2.0, dir_band_px: float = 4.0,
-                 false_ends: bool = False, false_end_sigma: float = 3.0,
-                 teacher_dir: str | None = None, frame_stride: int = 1):
+                 path_remap: dict[str, str] | None = None, max_points: int = 20, cl_sigma: float = 2.0,
+                 dir_band_px: float = 4.0, false_ends: bool = False, false_end_sigma: float = 3.0,
+                 frame_stride: int = 1, polyline_points: int = 0, poly_dense_points: int = 64,
+                 poly_min_piece_px: float = 2.0, field_targets: bool = True):
         self.data = subsample_frames(load_annotations(json_path, path_remap), frame_stride)
-        self.teacher_dir = teacher_dir
         self.transform = transform
         self.img_size = img_size
         self.sigmas = {"tail": tail_sigma, "tip": tip_sigma}
-        self.centerline = centerline
         self.max_points = max_points
         self.cl_sigma = cl_sigma
         self.dir_band_px = dir_band_px
         self.false_ends = false_ends
         self.false_end_sigma = false_end_sigma
+        self.poly_points = polyline_points
+        self.poly_dense_points = poly_dense_points
+        self.poly_min_piece_px = poly_min_piece_px
+        self.field_targets = field_targets
 
     def __len__(self) -> int:
         return len(self.data)
@@ -245,34 +263,30 @@ class NeedleDataset(Dataset):
         if tip_valid:
             keypoints.append(tuple(ann["tip_coords"]))
             labels.append("tip")
-        need_cl = self.centerline or self.false_ends
-        cl_pts = (ann.get("centerline_points") or [])[:self.max_points] if need_cl else []
+        cl_pts = (ann.get("centerline_points") or [])[:self.max_points] if self.false_ends else []
+        cl_start = len(keypoints)
         keypoints += [tuple(p) for p in cl_pts]
         labels += ["cl"] * len(cl_pts)
-
-        extra, prior_ok = {}, False
-        if self.teacher_dir:
-            from .dino_teacher import load_map
-            S = load_map(self.teacher_dir, ann["video_name"], ann["frame_id"])
-            prior_ok = S is not None
-            S = np.zeros((2, 2), np.float32) if S is None else S
-            extra["prior"] = cv2.resize(S, (image.shape[1], image.shape[0]), interpolation=cv2.INTER_LINEAR)
+        pc_start, pc_lens = len(keypoints), []
+        if self.poly_points:
+            for pc in label_pieces(ann):
+                keypoints += [tuple(q) for q in pc]
+                labels += ["pc"] * len(pc)
+                pc_lens.append(len(pc))
 
         if self.transform is not None:
-            out = self.transform(image=image, mask=mask, keypoints=keypoints, keypoint_labels=labels, **extra)
+            out = self.transform(image=image, mask=mask, keypoints=keypoints, keypoint_labels=labels)
             image, mask = out["image"], out["mask"]
-            prior = out.get("prior")
             moved = np.asarray(out["keypoints"], np.float32).reshape(-1, 2)
         else:
             moved = np.asarray(keypoints, np.float32).reshape(-1, 2)
             image = torch.from_numpy(image).permute(2, 0, 1).float() / 255.0
-            prior = extra.get("prior")
         if not torch.is_tensor(mask):
             mask = torch.from_numpy(mask)
 
         H, W = mask.shape[-2:]
         inside = lambda p: 0 <= p[0] < W and 0 <= p[1] < H
-        kept = {name: moved[i] for i, name in enumerate(labels) if name != "cl" and inside(moved[i])}
+        kept = {name: moved[i] for i, name in enumerate(labels) if name in ("tail", "tip") and inside(moved[i])}
 
         # Heatmap channels stay all-zero for keypoints that aren't visible
         kp = np.zeros(4, dtype=np.float32)
@@ -293,13 +307,11 @@ class NeedleDataset(Dataset):
             "kp_valid": torch.from_numpy(kp_valid),
             "frame_path": ann["frame_path"],
         }
-        if self.teacher_dir:
-            prior = torch.as_tensor(np.asarray(prior), dtype=torch.float32).reshape(1, H, W)
-            sample["dino_prior"] = prior
-            sample["dino_prior_valid"] = torch.tensor(float(prior_ok))
-        cl_moved = moved[len(labels) - len(cl_pts):]
-        if self.centerline:
-            sample.update(self._centerline_targets(ann, cl_moved, mask, H, W))
+        cl_moved = moved[cl_start:cl_start + len(cl_pts)]
+        if self.poly_points:
+            bounds = np.cumsum([pc_start] + pc_lens)
+            pieces = [moved[a:b].astype(np.float64) for a, b in zip(bounds[:-1], bounds[1:])]
+            sample.update(self._polyline_targets(ann, pieces, kept, mask, H, W))
         if self.false_ends:
             piece = np.asarray((ann.get("centerline_piece_index") or [0] * len(cl_moved))[:len(cl_moved)])
             fe = np.zeros((2, H, W), dtype=np.float32)
@@ -316,48 +328,68 @@ class NeedleDataset(Dataset):
             sample["false_end_map"] = torch.from_numpy(fe)
         return sample
 
-    def _centerline_targets(self, ann: dict, pts: np.ndarray, mask: torch.Tensor, H: int, W: int) -> dict:
-        P, n = self.max_points, len(pts)
-        piece = np.asarray((ann.get("centerline_piece_index") or [0] * n)[:n], np.int64)
-        oriented = bool(ann.get("oriented", False)) and n > 0
-        if n >= 2:
-            heat, tangent, band = render_centerline(pts, piece, H, W, self.cl_sigma, self.dir_band_px)
-        else:
-            heat, tangent, band = (np.zeros((H, W), np.float32), np.zeros((2, H, W), np.float32),
-                                   np.zeros((H, W), bool))
-        weight = (band & (mask.numpy() > 0) & oriented).astype(np.float32)
-        tangent = tangent * weight
+    def _polyline_targets(self, ann: dict, pieces: list, kept: dict, mask: torch.Tensor, H: int, W: int) -> dict:
+        K, M = self.poly_points, self.poly_dense_points
+        clipped = [c for p in pieces for c in clip_polyline(p, W, H)]
+        lens = [arclen(c[0])[-1] if len(c[0]) > 1 else 0.0 for c in clipped]
+        keep = [c for c, l in zip(clipped, lens) if l >= self.poly_min_piece_px]
+        if len(keep) > K // 2:                       # more pieces than the points can hold: keep the longest
+            order = sorted(np.argsort([-arclen(c[0])[-1] for c in keep])[:K // 2])
+            keep = [keep[i] for i in order]
+        oriented = bool(ann.get("oriented", False))
+        out = {"poly_points": np.zeros((K, 2), np.float32), "poly_breaks": np.zeros(K - 1, np.float32),
+               "poly_ends": np.full(2, END_OCCLUDED, np.int64), "poly_valid": np.float32(0), "poly_oriented": np.float32(oriented),
+               "poly_dense": np.zeros((M, 2), np.float32), "poly_dense_piece": np.full(M, -1, np.int64)}
+        if keep:
+            polys = [c[0] for c in keep]
+            pts, idx = sample_pieces_with_ends(polys, K)
+            dense, didx = sample_pieces_with_ends(polys, M)
 
-        pts_out = np.zeros((P, 2), np.float32)
-        valid = np.zeros(P, np.float32)
-        piece_out = np.full(P, -1, np.int64)
-        if n:
-            pts_out[:n] = pts / self.img_size
-            valid[:n] = [(0 <= x < W and 0 <= y < H) for x, y in pts]
-            piece_out[:n] = piece
-        return {
-            "centerline_heatmap": torch.from_numpy(heat).unsqueeze(0),
-            "direction": torch.from_numpy(tangent),
-            "direction_weight": torch.from_numpy(weight).unsqueeze(0),
-            "centerline_points": torch.from_numpy(pts_out),
-            "centerline_valid": torch.from_numpy(valid),
-            "centerline_piece": torch.from_numpy(piece_out),
-            "oriented": torch.tensor(float(oriented)),
-        }
+            def end_type(kp, q, cut):
+                if kp in kept and np.hypot(*(q - kept[kp])) <= 1.0:
+                    return END_ENDPOINT
+                return END_BORDER if cut else END_OCCLUDED
+
+            out.update(poly_points=pts.astype(np.float32), poly_breaks=(idx[1:] != idx[:-1]).astype(np.float32),
+                       poly_ends=np.array([end_type("tail", polys[0][0], keep[0][1]),
+                                           end_type("tip", polys[-1][-1], keep[-1][2])], np.int64),
+                       poly_valid=np.float32(1), poly_dense=dense.astype(np.float32), poly_dense_piece=didx)
+        res = {k: torch.as_tensor(v) for k, v in out.items()}
+        if not self.field_targets:
+            return res
+        heat = np.zeros((H, W), np.float32)
+        tangent = np.zeros((2, H, W), np.float32)
+        weight = np.zeros((H, W), np.float32)
+        if keep:
+            allp = np.concatenate(polys)
+            piece = np.concatenate([np.full(len(q), j) for j, q in enumerate(polys)])
+            heat, tangent, band = render_centerline(allp, piece, H, W, self.cl_sigma, self.dir_band_px)
+            weight = (band & (mask.numpy() > 0) & oriented).astype(np.float32)
+            tangent = tangent * weight
+        res.update(centerline_heatmap=torch.from_numpy(heat).unsqueeze(0), direction=torch.from_numpy(tangent),
+                   direction_weight=torch.from_numpy(weight).unsqueeze(0))
+        return res
 
 
-def build_dataset(cfg, split: str, augment: bool | None = None, frame_stride: int = 1) -> NeedleDataset:
+def build_dataset(cfg, split: str, augment: bool | None = None, frame_stride: int = 1,
+                  poly_targets: bool | None = None) -> NeedleDataset:
     """split in {"train", "val", "test"}; augmentation defaults to on for train only.
-    frame_stride > 1 keeps every n-th frame of each video (train.py passes cfg.frame_stride)."""
+    frame_stride > 1 keeps every n-th frame of each video (train.py passes cfg.frame_stride).
+    poly_targets: build the ordered-shaft GT (default: when a shaft head is on; evaluation passes True so
+    that every model, the baseline included, is scored on the ordered shaft). The dense field maps are
+    rendered only for the shaft-field head."""
     json_path = {"train": cfg.train_json, "val": cfg.val_json, "test": cfg.test_json}[split]
     augment = (split == "train") if augment is None else augment
+    if poly_targets is None:
+        poly_targets = cfg.polyline_head or cfg.shaft_fields
     return NeedleDataset(json_path, transform=build_transform(cfg, train=augment),
                          img_size=cfg.img_size, tail_sigma=cfg.tail_sigma, tip_sigma=cfg.tip_sigma,
-                         path_remap=cfg.path_remap, centerline=cfg.centerline_targets,
-                         max_points=cfg.max_centerline_points, cl_sigma=cfg.cl_sigma,
+                         path_remap=cfg.path_remap, max_points=cfg.max_centerline_points, cl_sigma=cfg.cl_sigma,
                          dir_band_px=cfg.dir_band_px, false_ends=cfg.false_end_weight > 0,
-                         false_end_sigma=cfg.false_end_sigma, teacher_dir=cfg.dino_teacher_dir,
-                         frame_stride=frame_stride)
+                         false_end_sigma=cfg.false_end_sigma, frame_stride=frame_stride,
+                         polyline_points=cfg.poly_points if poly_targets else 0,
+                         poly_dense_points=cfg.poly_dense_points, poly_min_piece_px=cfg.poly_min_piece_px,
+                         field_targets=cfg.shaft_fields)
 
 
 def build_loader(cfg, dataset: Dataset, shuffle: bool, pin_memory: bool = True) -> DataLoader:

@@ -1,18 +1,21 @@
 """
-Shared evaluation used by scripts/evaluate.py and scripts/eval_sequences.py.
+Evaluation used by scripts/evaluate.py.
 
 One model pass over a split gives a per-frame table (predict_frames); the visibility
 decision, including temporal smoothing along each sequence, is made on that table
-(decide_visibility), and every metric is computed from it. Both scripts therefore report
-the same numbers.
+(decide_visibility), and every metric is computed from it.
 
-Coordinates and pixel errors in the table are in reference pixels (cfg.metric_ref_size,
-512 by default), whatever img_size the model runs at.
+Ordered visible shaft, scored for every model on frames with a visible needle:
+  poly_*  the model's own ordered output (polyline head, or the decoded shaft fields of arm E1)
+  post_*  the ordered shaft decoded from the model's mask + tail / tip heatmaps with the GT
+          centerline pipeline (polyline.decode_mask_heatmaps); the only ordered output of the baseline
+
+Coordinates and pixel errors in the table are in reference pixels (cfg.metric_ref_size),
+whatever img_size the model runs at.
 """
 
 from __future__ import annotations
 
-import cv2
 import numpy as np
 import pandas as pd
 import torch
@@ -21,47 +24,9 @@ from tqdm import tqdm
 from .dataset import build_dataset, build_loader
 from .metrics import GT_VIS_CODES, KP_NAMES, EndpointStats, endpoint_errors, mask_metrics
 from .model import build_model, load_checkpoint
-from .skeleton import skeletonize
+from .polyline import POLY_TARGET_KEYS, decode_breaks, decode_fields, decode_mask_heatmaps, frame_metrics, summarize
 
 MASK_KEYS = ("dice", "precision", "recall", "dice_tol", "cl_recall", "cl_precision", "cl_dice")
-
-
-# ---- DINO-prior gating and endpoint geometry --------------------------------------------------
-def gate_mask(mask_logits: torch.Tensor, gate: torch.Tensor, thresh: float) -> tuple[torch.Tensor, np.ndarray]:
-    """
-    Remove predicted mask components (prob > 0.5, 8-connected) whose mean gate value is below
-    thresh. mask_logits [B,1,H,W], gate [B,1,H,W] in [0,1]. Returns (gated logits, removed pixels per frame).
-    """
-    out = mask_logits.clone()
-    pred = (torch.sigmoid(mask_logits.float()) > 0.5)[:, 0].cpu().numpy().astype(np.uint8)
-    g = gate[:, 0].float().cpu().numpy()
-    removed = np.zeros(len(pred), np.int64)
-    for b in range(len(pred)):
-        n, lab = cv2.connectedComponents(pred[b], connectivity=8)
-        if n <= 1:
-            continue
-        means = np.bincount(lab.ravel(), weights=g[b].ravel(), minlength=n) / np.maximum(
-            np.bincount(lab.ravel(), minlength=n), 1)
-        drop = np.flatnonzero(means < thresh)
-        drop = drop[drop > 0]
-        if len(drop):
-            kill = np.isin(lab, drop)
-            removed[b] = int(kill.sum())
-            out[b, 0][torch.from_numpy(kill).to(out.device)] = -20.0
-    return out, removed
-
-
-def skeleton_endpoints(mask: np.ndarray, min_area: float) -> np.ndarray:
-    """(K, 2) x/y skeleton endpoints (pixels with at most one 8-neighbour on the skeleton) of the mask
-    components >= min_area pixels. A closed loop has no endpoints."""
-    n, lab, stats, _ = cv2.connectedComponentsWithStats(mask.astype(np.uint8), connectivity=8)
-    keep = np.isin(lab, [i for i in range(1, n) if stats[i, cv2.CC_STAT_AREA] >= min_area])
-    if not keep.any():
-        return np.zeros((0, 2))
-    sk = skeletonize(keep).astype(np.uint8)
-    nb = cv2.filter2D(sk, -1, np.ones((3, 3), np.float32), borderType=cv2.BORDER_CONSTANT) - sk
-    ys, xs = np.nonzero(sk & (nb <= 1))
-    return np.stack([xs, ys], 1).astype(np.float64)
 
 
 # ---- model + one pass ------------------------------------------------------------------
@@ -75,6 +40,31 @@ def load_model(cfg, checkpoint, device):
     return model, info
 
 
+def _shaft_columns(prefix: str, P, B, E, gt: dict, b: int, s: float, cfg) -> dict:
+    """Row entries of one ordered-shaft prediction (points P [K,2], break logits B [K-1], end logits E
+    [2,3] or None; px at img_size) against the GT of batch item b; coordinates / metrics in ref px."""
+    ok = bool(gt["poly_valid"][b] > 0.5)
+    G = gt["poly_points"][b] * s
+    Ps = P * s
+    row = {f"{prefix}valid": int(ok), f"{prefix}oriented": int(gt["poly_oriented"][b] > 0.5),
+           f"{prefix}pts": ";".join(f"{x:.1f},{y:.1f}" for x, y in Ps),
+           f"{prefix}breaks": "".join(str(int(v)) for v in decode_breaks(B, cfg.poly_break_thresh,
+                                                                          cfg.poly_break_merge)),
+           f"{prefix}break_logits": ";".join(f"{v:.2f}" for v in B),
+           f"{prefix}p0_x": Ps[0, 0], f"{prefix}p0_y": Ps[0, 1], f"{prefix}pK_x": Ps[-1, 0], f"{prefix}pK_y": Ps[-1, 1],
+           f"{prefix}g0_x": G[0, 0] if ok else np.nan, f"{prefix}g0_y": G[0, 1] if ok else np.nan,
+           f"{prefix}gK_x": G[-1, 0] if ok else np.nan, f"{prefix}gK_y": G[-1, 1] if ok else np.nan}
+    if ok:
+        fm = frame_metrics(P, B, E, gt["poly_points"][b], gt["poly_breaks"][b], gt["poly_ends"][b],
+                           gt["poly_dense"][b], gt["poly_dense_piece"][b], bool(gt["poly_oriented"][b] > 0.5),
+                           cfg.poly_tol_px, cfg.poly_break_tol_px, s, cfg.poly_break_thresh, cfg.poly_break_merge,
+                           cfg.curv_near_px)
+        row.update({f"{prefix}{k}": v for k, v in fm.items() if not k.endswith("_end_prob")})
+        if prefix == "poly_" and "tail_end_prob" in fm:
+            row.update(tail_end_prob=fm["tail_end_prob"], tip_end_prob=fm["tip_end_prob"])
+    return row
+
+
 @torch.no_grad()
 def predict_frames(model, cfg, split: str, device) -> tuple[pd.DataFrame, object]:
     """
@@ -83,48 +73,61 @@ def predict_frames(model, cfg, split: str, device) -> tuple[pd.DataFrame, object
         <kp>_pred_x/_pred_y   heatmap argmax (ref px)      <kp>_peak   heatmap peak (sigmoid)
         <kp>_presence_prob    visibility head probability (nan without a head)
         <kp>_gt_x/_gt_y       GT (ref px, nan if hidden)   <kp>_visible  GT visibility (0/1)
-        <kp>_end_dist         distance (ref px) from the heatmap argmax to the nearest skeleton endpoint
-                              of the (gated) predicted mask (inf if the mask has none)
-        mask_<metric>         per-frame mask metrics (see metrics.mask_metrics), after cfg.mask_gate
-        mask_gate_removed_px  predicted mask pixels removed by the gate (ref px^2)
+        mask_<metric>         per-frame mask metrics (see metrics.mask_metrics)
+    ordered shaft, <src> = poly_ (the model's own ordered output: polyline head, or the decoded shaft
+    fields) and post_ (decoded from the mask + heatmaps, every model, with cfg.post_decode); frames
+    whose split record has centerline data:
+        <src>valid, <src>oriented   GT: a needle is visible / its order is known
+        <src>pts ("x,y;..." ref px), <src>breaks ("0101...", decoded with poly_break_thresh /
+        poly_break_merge), <src>break_logits (raw), <src>p0_x/_y, <src>pK_x/_y (first / last point),
+        <src>g0_x/_y, <src>gK_x/_y (first / last GT point), <src><polyline.frame_metrics key>
+        tail_end_prob / tip_end_prob   P(endpoint) of the first / last end (polyline head;
+                              presence_source polyline)
+    The post_ decoding uses the single-frame visibility rule heatmap peak > presence_thresh (no
+    temporal smoothing) to decide which of the predicted tail / tip anchor the shaft.
     """
-    gate_mode = getattr(cfg, "mask_gate", "none")
-    if gate_mode not in ("none", "student", "teacher"):
-        raise ValueError(f"mask_gate must be none / student / teacher, got {gate_mode!r}")
-    ds = build_dataset(cfg, split, augment=False)
+    ds = build_dataset(cfg, split, augment=False, poly_targets=True)
     loader = build_loader(cfg, ds, shuffle=False, pin_memory=device.type == "cuda")
     s = cfg.metric_ref_size / cfg.img_size
     r = cfg.img_size / cfg.metric_ref_size
     tol, iters = max(1, round(r)), max(10, round(10 * r))
+    want_aux = cfg.polyline_head or cfg.shaft_fields
+    K = cfg.poly_points
     rows, i0 = [], 0
     for batch in tqdm(loader, desc=f"{split} frames"):
         image = batch["image"].to(device)
-        if getattr(cfg, "channels_last", False):
+        if cfg.channels_last:
             image = image.contiguous(memory_format=torch.channels_last)
         with torch.autocast("cuda", enabled=cfg.amp and device.type == "cuda"):
-            mask_l, heat_l, pres_l, prior_l = model(image, return_prior=True)
-        removed = np.zeros(len(image), np.int64)
-        if gate_mode == "student":
-            if prior_l is None:
-                raise ValueError("mask_gate=student needs a model trained with dino_prior_head")
-            mask_l, removed = gate_mask(mask_l, torch.sigmoid(prior_l.float()), cfg.mask_gate_thresh)
-        elif gate_mode == "teacher":
-            if "dino_prior" not in batch:
-                raise ValueError("mask_gate=teacher needs dino_teacher_dir")
-            mask_l, removed = gate_mask(mask_l, batch["dino_prior"].to(device), cfg.mask_gate_thresh)
+            out = model(image, return_aux=want_aux)
+        mask_l, heat_l, pres_l = out[:3]
+        aux = out[3] if want_aux else {}
+        pP = pB = pE = None
+        if aux.get("poly") is not None:
+            poly = aux["poly"]
+            pP = poly["points"][-1].float().cpu().numpy()
+            pB, pE = poly["breaks"].float().cpu().numpy(), poly["ends"].float().cpu().numpy()
+        elif aux.get("field") is not None:                 # fields only (arm E1): decode without learning
+            pP, pB = np.zeros((len(image), K, 2)), np.full((len(image), K - 1), -10.0)
+            pP[:] = np.nan
+            for b, f in enumerate(aux["field"].float().cpu().numpy()):
+                dec = decode_fields(f, K)
+                if dec is not None:
+                    pP[b], pB[b] = dec
+        has_gt = "poly_valid" in batch
+        gt = {k: batch[k].numpy() for k in POLY_TARGET_KEYS} if has_gt else None
         pred_bin = (torch.sigmoid(mask_l.float()) > 0.5)[:, 0].cpu().numpy()
         p = torch.sigmoid(heat_l.float())
-        B, K, H, W = p.shape
-        peak, arg = p.view(B, K, -1).max(dim=2)
-        xy = torch.stack([(arg % W).float(), (arg // W).float()], dim=2).cpu().numpy() * s
+        B, _, H, W = p.shape
+        peak, arg = p.view(B, 2, -1).max(dim=2)
+        xy_img = torch.stack([(arg % W).float(), (arg // W).float()], dim=2).cpu().numpy()
+        xy = xy_img * s
         peak = peak.cpu().numpy()
         prob = torch.sigmoid(pres_l.float()).cpu().numpy() if pres_l is not None else None
         g = batch["keypoints"].view(-1, 2, 2).numpy() * cfg.img_size * s
         v = batch["kp_valid"].numpy()
         mm = mask_metrics(mask_l, batch["mask"].to(device), tol, iters)
-        min_area = getattr(cfg, "endpoint_min_area_px", 20.0) / s ** 2
         for b in range(B):
-            ends = skeleton_endpoints(pred_bin[b], min_area) * s
             ann = ds.data[i0 + b]
             row = {"idx": i0 + b, "seq": ann["video_name"], "frame": int(ann["frame_id"]),
                    "frame_path": ann["frame_path"]}
@@ -134,11 +137,21 @@ def predict_frames(model, cfg, split: str, device) -> tuple[pd.DataFrame, object
                             f"{name}_presence_prob": prob[b, k] if prob is not None else np.nan,
                             f"{name}_gt_x": g[b, k, 0] if v[b, k] else np.nan,
                             f"{name}_gt_y": g[b, k, 1] if v[b, k] else np.nan,
-                            f"{name}_visible": int(v[b, k]),
-                            f"{name}_end_dist": float(np.min(np.linalg.norm(ends - xy[b, k], axis=1)))
-                            if len(ends) else np.inf})
+                            f"{name}_visible": int(v[b, k])})
             row.update({f"mask_{m}": mm[m][b] for m in MASK_KEYS})
-            row["mask_gate_removed_px"] = float(removed[b] * s ** 2)
+            if has_gt:
+                if pP is not None:
+                    if np.isnan(pP[b]).any():               # E1: nothing decoded -> a point at the image centre
+                        pP[b] = cfg.img_size / 2
+                    row.update(_shaft_columns("poly_", pP[b], pB[b], pE[b] if pE is not None else None, gt, b, s, cfg))
+                if cfg.post_decode:
+                    kp = [xy_img[b, k] if peak[b, k] > cfg.presence_thresh else None for k in range(2)]
+                    dec = decode_mask_heatmaps(pred_bin[b], kp[0], kp[1], K, cfg.post_smooth_px,
+                                               cfg.post_min_piece_px)
+                    if dec is None:                          # empty mask: a point at the image centre
+                        dec = (np.full((K, 2), cfg.img_size / 2), np.full(K - 1, -10.0),
+                               np.tile([-10.0, 10.0, -10.0], (2, 1)))
+                    row.update(_shaft_columns("post_", *dec, gt, b, s, cfg))
             rows.append(row)
         i0 += B
     return pd.DataFrame(rows), ds
@@ -172,8 +185,7 @@ def decide_visibility(df: pd.DataFrame, cfg) -> pd.DataFrame:
     Returns the table sorted by (seq, frame).
     """
     df = df.sort_values(["seq", "frame"]).reset_index(drop=True)
-    has_head = df["tip_presence_prob"].notna().any()
-    src = cfg.presence_source if has_head else "heatmap"
+    src = effective_source(df, cfg)
     mode = cfg.visibility_smoothing
     if mode not in ("none", "majority", "hysteresis"):
         raise ValueError(f"visibility_smoothing must be none / majority / hysteresis, got {mode!r}")
@@ -182,17 +194,13 @@ def decide_visibility(df: pd.DataFrame, cfg) -> pd.DataFrame:
     st = stretches(df)
     for k, name in enumerate(KP_NAMES):
         peak, prob = df[f"{name}_peak"].to_numpy(), df[f"{name}_presence_prob"].to_numpy()
-        score = prob if src == "head" else peak
+        score = {"head": prob, "polyline": df[f"{name}_end_prob"].to_numpy() if src == "polyline" else None}.get(src, peak)
         if src == "head_and_peak":
             raw = (prob > cfg.presence_thresh) & (peak > cfg.peak_thresh[k])
+        elif src == "polyline":
+            raw = score > getattr(cfg, "poly_end_thresh", 0.5)
         else:
             raw = score > cfg.presence_thresh
-        gate_px = getattr(cfg, "endpoint_gate_px", 0.0)
-        if gate_px > 0:                                   # endpoint geometry: only at a mask-skeleton end
-            near = df[f"{name}_end_dist"].to_numpy() <= gate_px
-            raw = raw & near
-            if mode == "hysteresis":
-                score = np.where(near, score, 0.0)
         present = np.zeros(len(df), bool)
         for s in np.unique(st):
             m = st == s
@@ -206,17 +214,26 @@ def decide_visibility(df: pd.DataFrame, cfg) -> pd.DataFrame:
     return df
 
 
-def rule_name(cfg, has_head: bool = True) -> str:
-    src = cfg.presence_source if has_head else "heatmap"
+def effective_source(df: pd.DataFrame, cfg) -> str:
+    """cfg.presence_source, falling back to the heatmap peak when the table lacks the needed scores."""
+    src = cfg.presence_source
+    if src in ("head", "head_and_peak") and not df["tip_presence_prob"].notna().any():
+        return "heatmap"
+    if src == "polyline" and "tip_end_prob" not in df:
+        return "heatmap"
+    return src
+
+
+def rule_name(cfg, has_head: bool = True, has_poly: bool = True) -> str:
+    src = cfg.presence_source
+    if (src in ("head", "head_and_peak") and not has_head) or (src == "polyline" and not has_poly):
+        src = "heatmap"
     base = {"heatmap": f"heatmap peak > {cfg.presence_thresh}", "head": f"head > {cfg.presence_thresh}",
-            "head_and_peak": f"head > {cfg.presence_thresh} and peak > {cfg.peak_thresh}"}[src]
+            "head_and_peak": f"head > {cfg.presence_thresh} and peak > {cfg.peak_thresh}",
+            "polyline": f"polyline end type endpoint > {getattr(cfg, 'poly_end_thresh', 0.5)}"}[src]
     sm = {"none": "", "majority": f", majority over {cfg.majority_window} frames",
           "hysteresis": f", hysteresis on > {cfg.hyst_on} / off < {cfg.hyst_off}"}[cfg.visibility_smoothing]
-    gate = getattr(cfg, "endpoint_gate_px", 0.0)
-    eg = f", only within {gate:g} px of a mask-skeleton endpoint" if gate > 0 else ""
-    mg = getattr(cfg, "mask_gate", "none")
-    mgs = f"; mask gated by {mg} prior < {cfg.mask_gate_thresh}" if mg != "none" else ""
-    return base + eg + sm + mgs
+    return base + sm
 
 
 # ---- metrics from the table ---------------------------------------------------------------------
@@ -249,8 +266,17 @@ def frame_summary(df: pd.DataFrame, e: dict, cfg) -> dict:
            **st.compute(),
            **{f"mask_{m}": float(df[f"mask_{m}"].mean()) for m in MASK_KEYS},
            "px_unit": f"pixels of a {cfg.metric_ref_size}-px input",
-           "visibility_rule": rule_name(cfg, df["tip_presence_prob"].notna().any())}
+           "visibility_rule": rule_name(cfg, df["tip_presence_prob"].notna().any(), "tip_end_prob" in df)}
+    for src in SHAFT_SOURCES:
+        if f"{src}valid" in df:
+            v = df[df[f"{src}valid"] == 1]
+            rows = v[[c for c in v.columns if c.startswith(src) and c[len(src):] not in SHAFT_TEXT_COLS]]
+            out.update(summarize(rows.rename(columns=lambda c: c[len(src):]), cfg.poly_tol_px, prefix=src))
     return out
+
+
+SHAFT_SOURCES = ("poly_", "post_")       # the model's own ordered output; mask + heatmap post-processing
+SHAFT_TEXT_COLS = ("valid", "oriented", "pts", "breaks", "break_logits")
 
 
 def temporal(df: pd.DataFrame) -> dict:
@@ -283,6 +309,18 @@ def temporal(df: pd.DataFrame) -> dict:
         out[f"{name}_jitter_pairs"] = int(len(jit))
         out[f"{name}_presence_toggles"] = int((nxt & (pres[1:] != pres[:-1])).sum())
         out[f"{name}_gt_visibility_toggles"] = int((nxt & (vis[1:] != vis[:-1])).sum())
+    for src in SHAFT_SOURCES:
+        if f"{src}valid" not in df:
+            continue
+        # orientation reversals: the first -> last chord turns by > 90 deg between consecutive frames
+        # while the GT chord does not (both frames with a visible needle)
+        u = df[[f"{src}pK_x", f"{src}pK_y"]].to_numpy() - df[[f"{src}p0_x", f"{src}p0_y"]].to_numpy()
+        g = df[[f"{src}gK_x", f"{src}gK_y"]].to_numpy() - df[[f"{src}g0_x", f"{src}g0_y"]].to_numpy()
+        val = df[f"{src}valid"].to_numpy() > 0
+        ok = nxt & val[1:] & val[:-1]
+        rev = ((u[1:] * u[:-1]).sum(1) < 0) & ((g[1:] * g[:-1]).sum(1) >= 0)
+        out[f"{src}pairs"] = int(ok.sum())
+        out[f"{src}reversals"] = int((ok & rev).sum())
     return out
 
 
@@ -303,6 +341,9 @@ def temporal_summary(per_seq: pd.DataFrame) -> dict:
            "identity_episodes_per_1000_frames": 1000 * tot["identity_episodes"] / max(tot["frames"], 1),
            "identity_episode_len_mean": tot["identity_error_frames"] / max(tot["identity_episodes"], 1),
            "identity_episode_len_max": int(per_seq["identity_episode_len_max"].max())}
+    for src in SHAFT_SOURCES:
+        if f"{src}pairs" in per_seq:
+            out[f"{src}reversals_per_100_pairs"] = 100 * tot[f"{src}reversals"] / max(tot[f"{src}pairs"], 1)
     for name in KP_NAMES:
         w, m = per_seq[f"{name}_jitter_pairs"], per_seq[f"{name}_jitter_px_mean"].fillna(0)
         out[f"{name}_jitter_px_mean"] = float((w * m).sum() / max(w.sum(), 1))
@@ -338,7 +379,7 @@ def smoothing_sweep(df: pd.DataFrame, cfg) -> pd.DataFrame:
     for mode, extra in variants:
         c = type("C", (), {**{k: getattr(cfg, k) for k in ("presence_source", "presence_thresh", "peak_thresh",
                                                            "majority_window", "hyst_on", "hyst_off",
-                                                           "endpoint_gate_px")},
+                                                           "poly_end_thresh")},
                            "visibility_smoothing": mode, **extra})()
         d = decide_visibility(df, c)
         st, r = stretches(d), {"smoothing": mode, **{k: str(v) for k, v in extra.items()}}

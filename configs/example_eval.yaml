@@ -27,6 +27,10 @@ hyst_on: [0.35, 0.35]                      # hysteresis (causal, for live video)
 hyst_off: [0.25, 0.25]                     #   hidden below off; (tail, tip)
 
 # ---- metrics ----
-metric_ref_size: 512                       # pixel metrics in px of a 512-px input
-kp_tol_px: [6.0, 4.0]                      # (tail, tip) radius of a correct keypoint
-id_near_px: 15.0                           # endpoint this close to the OTHER endpoint = identity error
+metric_ref_size: 768                       # pixel metrics in px of the 768-px input
+kp_tol_px: [9.0, 6.0]                      # (tail, tip) radius of a correct keypoint
+id_near_px: 22.5                           # endpoint this close to the OTHER endpoint = identity error
+# ordered visible shaft (needs split JSONs with centerline_pieces, e.g. splits/final_pieces/val.json):
+# post_* = decoded from the mask + heatmaps (every model), poly_* = the model's own ordered output
+post_decode: true
+poly_tol_px: [5.0, 10.0]

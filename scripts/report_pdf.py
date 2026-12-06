@@ -8,7 +8,7 @@ One PDF with every evaluation result of one or more training runs.
     python scripts/report_pdf.py --run baseline=outputs/baseline_eligible \
         --run step1=outputs/step1_focal --out outputs/compare_step0_step1.pdf
 
-Per run it reads (from scripts/train.py, evaluate.py and eval_sequences.py):
+Per run it reads (from scripts/train.py and evaluate.py):
     <run>/config.yaml, <run>/history.csv
     <run>/<split>_eval/{summary_metrics.json, per_sample_metrics.csv, qualitative/*/*.png}
     <run>/<split>_sequences/{summary.json, per_frame.csv, per_sequence.csv}
@@ -179,11 +179,11 @@ def page_overview(pdf, runs, split, splits_summary):
                                                                + (f" (peak > {r.cfg.get('peak_thresh')} tail, tip)"
                                                                   if r.cfg.get('presence_source') == 'head_and_peak' else "")),
             ("false-end penalty · σ", lambda r: f"{r.cfg.get('false_end_weight', 0)} · {r.cfg.get('false_end_sigma', '–')}"),
-            ("ellipse regularizer", lambda r: "off" if (r.cfg.get("ell_start_epoch", 0) or 0) >= (r.cfg.get("epochs") or 0)
-                                              else f"from epoch {r.cfg.get('ell_start_epoch')}"),
+            ("shaft fields · polyline head · prior", lambda r: f"{r.cfg.get('shaft_fields', False)} · "
+                                                               f"{r.cfg.get('polyline_head', False)} · "
+                                                               f"{r.cfg.get('poly_reg', 'none')}"),
             ("gauss noise std range · p", lambda r: f"{r.cfg.get('gauss_noise_std_range', 'albumentations default')} · "
                                                     f"{r.cfg.get('gauss_noise_p')}"),
-            ("centerline targets", lambda r: str(r.cfg.get("centerline_targets", False))),
             ("presence threshold", lambda r: str(r.cfg.get("presence_thresh")))]
     rows = [[k] + [textwrap.shorten(str(f(r)), 70) for r in runs] for k, f in keys]
     draw_table(ax, rows, ["setting"] + [r.name for r in runs],
@@ -255,7 +255,7 @@ def headline_rows(r: Run):
 
 
 def page_headline(pdf, runs, split):
-    fig = new_page("Headline metrics", f"{split} split · frame-level from evaluate.py, temporal from eval_sequences.py")
+    fig = new_page("Headline metrics", f"{split} split · frame-level and temporal, from evaluate.py")
     per_run = [headline_rows(r) for r in runs]
     rows, section_rows = [], []
     for si, (sec, items) in enumerate(per_run[0]):

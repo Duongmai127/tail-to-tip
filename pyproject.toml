@@ -1,7 +1,7 @@
 [project]
 name = "curved-needle-tracking"
 version = "0.1.0"
-description = "How to enforce geometric prior on your curved needle segmentation and keypoint tracking?"
+description = "Curved suture-needle mask, tail / tip keypoints and ordered visible-shaft keypoints from endoscopic video"
 readme = "README.md"
 authors = [
     { name = "Duongmai127", email = "duongmaixa1207@gmail.com" }

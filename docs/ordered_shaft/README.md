@@ -325,7 +325,7 @@ Results go to `needle_runs/polyline/<approach>_s<seed>/`, next to the arms.
 
 ```bash
 uv run python scripts/compare_polyline_val.py --root outputs/polyline \
-    --runs baseline:post E2:poly nnunet:post hrnet:poly --ref baseline:post
+    --runs baseline:post E1:poly E2:poly nnunet:post hrnet:poly --ref baseline:post
 ```
 
 - **Test split** ([scripts/run_baseline_test.sh](../../scripts/run_baseline_test.sh)): evaluates trained

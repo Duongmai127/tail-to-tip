@@ -17,7 +17,7 @@
 #   SMOKE=1 bash scripts/run_baseline_test.sh                                   # first 48 test frames only
 #   nohup env SEED=29 bash scripts/run_baseline_test.sh > outputs/polyline/test_s29.out 2>&1 &
 #   uv run --no-sync python scripts/compare_polyline_val.py --split test --root outputs/polyline \
-#       --runs baseline:post E2:poly nnunet:post hrnet:poly --ref baseline:post
+#       --runs baseline:post E1:poly E2:poly nnunet:post hrnet:poly --ref baseline:post
 #
 # Results: ROOT/<approach>_s<seed>/{test_eval,test_sequences,test_eval.log}
 #          (SMOKE=1: ROOT/<approach>_s<seed>/test_smoke/{test_eval,test_sequences,test_eval.log})

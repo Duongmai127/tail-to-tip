@@ -328,6 +328,10 @@ uv run python scripts/compare_polyline_val.py --root outputs/polyline \
     --runs baseline:post E2:poly nnunet:post hrnet:poly --ref baseline:post
 ```
 
+- **Test split** ([scripts/run_baseline_test.sh](../../scripts/run_baseline_test.sh)): evaluates trained
+  checkpoints (HRNet, nnU-Net and the arms) on `splits/final_pieces/test.json` with the val settings and
+  writes `<run>_s<seed>/test_eval/` and `test_sequences/`. Compare with `compare_polyline_val.py --split test`.
+
 ## Decision rules (fixed before the runs)
 
 - **A dedicated architecture is better** if `E2:poly` (or `E1:poly` / `E4:poly`) beats

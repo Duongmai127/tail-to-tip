@@ -105,6 +105,8 @@ def main():
     p.add_argument("--ref", default=None, help="reference entry for the differences (default: the first)")
     p.add_argument("--tols", nargs=2, type=float, default=[5.0, 10.0])
     p.add_argument("--boot", type=int, default=5000)
+    p.add_argument("--split", default="val", choices=["val", "test"],
+                   help="reads <run>_s<seed>/<split>_sequences/per_frame.csv (scripts/run_baseline_test.sh: test)")
     a = p.parse_args()
     root, tols = Path(a.root), a.tols
     warnings.filterwarnings("ignore", "Mean of empty slice")       # e.g. end types of E1 (none)
@@ -117,7 +119,7 @@ def main():
         src = SOURCES[source]
         mats = []
         for seed, d in seed_dirs(root, run):
-            f = Path(d) / "val_sequences" / "per_frame.csv"
+            f = Path(d) / f"{a.split}_sequences" / "per_frame.csv"
             if not f.exists():
                 print(f"skip {d}: no {f.relative_to(d)}")
                 continue
@@ -137,12 +139,13 @@ def main():
     if not entries:
         raise SystemExit("no runs with ordered-shaft columns found")
     S = pd.DataFrame(rows)
-    S.to_csv(root / "shaft_seed_summary.csv", index=False)
+    tag = "" if a.split == "val" else f"_{a.split}"                # val keeps the old file names
+    S.to_csv(root / f"shaft_seed_summary{tag}.csv", index=False)
     pd.set_option("display.width", 250)
     cols = [c for c in S.columns if c not in ("entry", "seed")]
     g = S.groupby("entry")[cols]
     t = (g.mean().map(lambda v: f"{v:.4f}") + " ± " + g.std().map(lambda v: f"{v:.4f}")).T[entries]
-    print(f"1. val ordered-shaft metrics, mean ± std over seeds ({', '.join(f'{e}: {seeds[e]}' for e in entries)})")
+    print(f"1. {a.split} ordered-shaft metrics, mean ± std over seeds ({', '.join(f'{e}: {seeds[e]}' for e in entries)})")
     print(t.to_string())
 
     ref = a.ref or entries[0]
@@ -177,8 +180,8 @@ def main():
         print(f"   {e:14s} | " + " | ".join(parts[:4]))
         print(f"   {'':14s} | " + " | ".join(parts[4:]))
     print(f"   lower is better: {', '.join(LOWER)}")
-    pd.DataFrame(out).to_csv(root / "shaft_comparison.csv", index=False)
-    print(f"\nwrote {root / 'shaft_seed_summary.csv'}, {root / 'shaft_comparison.csv'}")
+    pd.DataFrame(out).to_csv(root / f"shaft_comparison{tag}.csv", index=False)
+    print(f"\nwrote {root / f'shaft_seed_summary{tag}.csv'}, {root / f'shaft_comparison{tag}.csv'}")
 
 
 if __name__ == "__main__":

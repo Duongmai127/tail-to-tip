@@ -589,24 +589,26 @@ def decode_mask_heatmaps(mask: np.ndarray, tail, tip, K: int, smooth_px: int = 2
     return pts, np.where(idx[1:] != idx[:-1], 10.0, -10.0), ends
 
 
-def decode_fields(field: np.ndarray, K: int, heat_thresh: float = 0.5, min_px: float = 4.0):
+def decode_fields(field: np.ndarray, K: int, heat_thresh: float = 0.5, min_px: float = 4.0, smooth_px: int = 0):
     """
     Non-learned polyline from the dense fields (arm E1): threshold the centerline heat, take the
-    longest skeleton path of every component, chain the pieces end to end (nearest free end, as
+    longest skeleton path of every component, box-smooth it along the path (smooth_px half-window, ends
+    fixed, as decode_mask_heatmaps and the GT pipeline do; 0 = the raw pixel staircase), chain the pieces end to end (nearest free end, as
     the labels were built), orient the chain so it runs along the predicted tail->tip tangent, and
     sample K points with both ends of every piece. field [3,H,W] logits (heat, tangent x, y).
     Returns (points [K,2], break logits [K-1]) or None when nothing is detected.
     """
     import cv2
 
-    from .skeleton import chain, longest_paths, sample_pieces_with_ends, skeletonize
+    from .skeleton import chain, longest_paths, sample_pieces_with_ends, skeletonize, smooth
     heat = 1 / (1 + np.exp(-field[0]))
     m = (heat > heat_thresh).astype(np.uint8)
     if m.sum() < min_px:
         return None
     n, lab = cv2.connectedComponents(m, connectivity=8)
     paths = longest_paths(skeletonize(m > 0), lab, list(range(1, n)))
-    pieces = [q for q in paths.values() if len(q) >= 2 and np.linalg.norm(np.diff(q, axis=0), axis=1).sum() >= min_px]
+    pieces = [smooth(q, smooth_px) if smooth_px > 0 else q for q in paths.values() if len(q) >= 2]
+    pieces = [q for q in pieces if np.linalg.norm(np.diff(q, axis=0), axis=1).sum() >= min_px]
     if not pieces:
         return None
     if len(pieces) > K // 2:

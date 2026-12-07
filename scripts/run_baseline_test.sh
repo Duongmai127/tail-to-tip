@@ -32,6 +32,9 @@
 #   NNUNET_VENV      default ~/venv-nnunet            NNUNET_CKPT  default checkpoint_best.pth (as on val)
 #   WORKERS   data-loader workers, default min(nproc, 12)
 #   SMOKE     1 = evaluate only the first 48 test frames, into a separate test_smoke/ folder
+#   SPLIT     test (default) | val: val writes ROOT/<run>/{val_eval,val_sequences,val_eval.log}, replacing
+#             the run's val results (e.g. to re-score E1 after a decoder change)
+#   EXTRA     extra config overrides for every run, space separated, e.g. EXTRA="field_smooth_px=0"
 set -euo pipefail
 
 APPROACH=${APPROACH:-both}
@@ -46,32 +49,39 @@ NNUNET_VENV=${NNUNET_VENV:-$HOME/venv-nnunet}
 NNUNET_CKPT=${NNUNET_CKPT:-checkpoint_best.pth}
 WORKERS=${WORKERS:-$(( $(nproc) > 12 ? 12 : $(nproc) ))}
 SMOKE=${SMOKE:-0}
+SPLIT=${SPLIT:-test}
+EXTRA=${EXTRA:-}
+VAL_JSON=splits/final_pieces/val.json
 
 [[ -f "$BASE" ]] || { echo "missing $BASE"; exit 1; }
-[[ -f "$TEST_JSON" ]] || { echo "missing $TEST_JSON (set TEST_JSON=...)"; exit 1; }
+[[ $SPLIT == test || $SPLIT == val ]] || { echo "SPLIT must be test or val"; exit 1; }
+JSON=$([[ $SPLIT == val ]] && echo "$VAL_JSON" || echo "$TEST_JSON")
+[[ -f "$JSON" ]] || { echo "missing $JSON"; exit 1; }
 export CUDA_VISIBLE_DEVICES=$GPU PYTHONUNBUFFERED=1
 log() { echo "$(date '+%F %T') $*"; }
 
 # Same evaluation settings as the val run in run_baselines.sh, with the test split added.
 EVAL_SET=(presence_source=heatmap presence_thresh=0.3 visibility_smoothing=majority majority_window=5
-          metric_ref_size=768 "kp_tol_px=[9.0,6.0]" id_near_px=22.5 val_json=splits/final_pieces/val.json
+          metric_ref_size=768 "kp_tol_px=[9.0,6.0]" id_near_px=22.5 val_json="$VAL_JSON"
           test_json="$TEST_JSON" num_workers="$WORKERS")
+read -ra EXTRA_SET <<< "$EXTRA"
+EVAL_SET+=("${EXTRA_SET[@]}")
 TRAIN_SET=(num_workers="$WORKERS")
 
 summary() {   # the same headline metrics run_baselines.sh prints
   tail -n 40 "$1" | grep -E "^  (dice|tail_f1|tip_f1|(poly|post)_(curve_f1@5|break_f1|curv_mae_per_kpx|turn_err_deg)) " || true
 }
 
-# where a run's test results go (a subfolder for SMOKE, so a smoke run never overwrites the real one)
+# where a run's results go (a subfolder for SMOKE, so a smoke run never overwrites the real one)
 results_dir() {
   local run=$1
   if [[ $SMOKE == 1 ]]; then
-    mkdir -p "$run/test_smoke"
-    uv run --no-sync python - "$TEST_JSON" "$run/test_smoke/test.json" <<'EOF'
+    mkdir -p "$run/${SPLIT}_smoke"
+    uv run --no-sync python - "$JSON" "$run/${SPLIT}_smoke/$SPLIT.json" <<'EOF'
 import json, sys
 json.dump(json.load(open(sys.argv[1]))[:48], open(sys.argv[2], "w"))
 EOF
-    echo "$run/test_smoke"
+    echo "$run/${SPLIT}_smoke"
   else
     echo "$run"
   fi
@@ -82,12 +92,12 @@ run_hrnet() {
   [[ -f "$run/best_model.pt" ]] || { log "hrnet: no $run/best_model.pt (copy it from Drive)"; return 1; }
   local out args=(output_dir="$run" "${EVAL_SET[@]}")      # evaluate loads <output_dir>/best_model.pt
   out=$(results_dir "$run")
-  [[ $SMOKE == 1 ]] && args+=(test_json="$out/test.json")
-  log "hrnet: evaluating $run/best_model.pt on $TEST_JSON -> $out/test_eval.log"
+  [[ $SMOKE == 1 ]] && args+=("${SPLIT}_json=$out/$SPLIT.json")
+  log "hrnet: evaluating $run/best_model.pt on $JSON -> $out/${SPLIT}_eval.log"
   uv run --no-sync python scripts/baseline_hrnet.py evaluate --config "$BASE" --out "$out" \
-      --split test --set "${args[@]}" > "$out/test_eval.log" 2>&1 || return 1
-  summary "$out/test_eval.log"
-  log "hrnet: done -> $out/test_eval"
+      --split "$SPLIT" --set "${args[@]}" > "$out/${SPLIT}_eval.log" 2>&1 || return 1
+  summary "$out/${SPLIT}_eval.log"
+  log "hrnet: done -> $out/${SPLIT}_eval"
 }
 
 run_nnunet() {
@@ -108,12 +118,12 @@ run_nnunet() {
   export nnUNet_raw=$NNUNET_DIR/raw nnUNet_preprocessed=$NNUNET_DIR/preprocessed nnUNet_results=$NNUNET_DIR/results
   local out args=("${TRAIN_SET[@]}" "${EVAL_SET[@]}")
   out=$(results_dir "$run")
-  [[ $SMOKE == 1 ]] && args+=(test_json="$out/test.json")
-  log "nnunet: evaluating $folder/fold_0/$NNUNET_CKPT on $TEST_JSON -> $out/test_eval.log"
+  [[ $SMOKE == 1 ]] && args+=("${SPLIT}_json=$out/$SPLIT.json")
+  log "nnunet: evaluating $folder/fold_0/$NNUNET_CKPT on $JSON -> $out/${SPLIT}_eval.log"
   "$NNUNET_VENV/bin/python" scripts/baseline_nnunet.py evaluate --config "$BASE" --model-dir "$folder" \
-      --checkpoint "$NNUNET_CKPT" --out "$out" --split test --set "${args[@]}" > "$out/test_eval.log" 2>&1 || return 1
-  summary "$out/test_eval.log"
-  log "nnunet: done -> $out/test_eval"
+      --checkpoint "$NNUNET_CKPT" --out "$out" --split "$SPLIT" --set "${args[@]}" > "$out/${SPLIT}_eval.log" 2>&1 || return 1
+  summary "$out/${SPLIT}_eval.log"
+  log "nnunet: done -> $out/${SPLIT}_eval"
 }
 
 # the study's own arms (scripts/launch_polyline.sh): BASE + the arm's head switches, weights from the run folder
@@ -128,12 +138,12 @@ run_arm() {
   [[ -f "$run/best_model.pt" ]] || { log "$arm: no $run/best_model.pt (copy it from Drive)"; return 1; }
   local out args=("${sw[@]}" "${EVAL_SET[@]}")
   out=$(results_dir "$run")
-  [[ $SMOKE == 1 ]] && args+=(test_json="$out/test.json")
-  log "$arm: evaluating $run/best_model.pt on $TEST_JSON -> $out/test_eval.log"
-  uv run --no-sync python scripts/evaluate.py --config "$BASE" --checkpoint "$run/best_model.pt" --split test \
-      --no-figures --out "$out" --set "${args[@]}" > "$out/test_eval.log" 2>&1 || return 1
-  summary "$out/test_eval.log"
-  log "$arm: done -> $out/test_eval"
+  [[ $SMOKE == 1 ]] && args+=("${SPLIT}_json=$out/$SPLIT.json")
+  log "$arm: evaluating $run/best_model.pt on $JSON -> $out/${SPLIT}_eval.log"
+  uv run --no-sync python scripts/evaluate.py --config "$BASE" --checkpoint "$run/best_model.pt" --split "$SPLIT" \
+      --no-figures --out "$out" --set "${args[@]}" > "$out/${SPLIT}_eval.log" 2>&1 || return 1
+  summary "$out/${SPLIT}_eval.log"
+  log "$arm: done -> $out/${SPLIT}_eval"
 }
 
 todo=()
@@ -145,11 +155,11 @@ for a in $APPROACH; do
   esac
 done
 
-log "test split $TEST_JSON, seed $SEED, GPU ${GPU:-none}, $WORKERS workers"
+log "$SPLIT split $JSON, seed $SEED, GPU ${GPU:-none}, $WORKERS workers"
 failed=()
 for a in "${todo[@]}"; do
   case $a in hrnet|nnunet) f=run_$a ;; *) f="run_arm $a" ;; esac
-  $f || { failed+=("$a"); log "$a: FAILED (see its test_eval.log)"; }
+  $f || { failed+=("$a"); log "$a: FAILED (see its ${SPLIT}_eval.log)"; }
 done
 [[ ${#failed[@]} -eq 0 ]] || { log "failed: ${failed[*]}"; exit 1; }
 log "all done"

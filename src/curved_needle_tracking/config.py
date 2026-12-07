@@ -142,6 +142,8 @@ class Config:
     post_decode: bool = True
     post_smooth_px: int = 2                 # box smoothing half-window along the skeleton (px at img_size)
     post_min_piece_px: float = 4.0          # skeleton pieces shorter than this are dropped (px at img_size)
+    field_smooth_px: int = 2                # arm E1 (polyline.decode_fields): the same smoothing of the decoded
+                                            # centerline skeleton (0 = none, the decoder before 2026-12-07)
     # medial-axis curvature metrics (polyline.curvature_metrics; px at metric_ref_size)
     curv_near_px: float = 10.0              # a predicted vertex is scored only if it is this close to the GT shaft
 

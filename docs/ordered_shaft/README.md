@@ -25,7 +25,7 @@ differ.
 | Arm | Heads on top of mask + heatmaps | Its own ordered output (`poly_*`) |
 |---|---|---|
 | **baseline** | none | none; its ordered shaft is the post-processing below (`post_*`) |
-| **E1** | shaft fields (centerline heat + tail→tip tangent) | fields decoded by hand: skeleton → chain → orient by the tangent |
+| **E1** | shaft fields (centerline heat + tail→tip tangent) | fields decoded by hand: skeleton → smooth (`field_smooth_px`, 2 like the GT pipeline; 0 before 2026-12-07) → chain → orient by the tangent |
 | **E2** | shaft fields + polyline head | learned: K points, breaks, end types |
 | **E4** | polyline head only | learned |
 | **R1–R4** | E2 + a shape prior on the points | learned (R1 convexity, R2 relaxed ellipse, R3 strict ellipse, R4 R1 + R2) |

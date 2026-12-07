@@ -112,7 +112,7 @@ def predict_frames(model, cfg, split: str, device) -> tuple[pd.DataFrame, object
             pP, pB = np.zeros((len(image), K, 2)), np.full((len(image), K - 1), -10.0)
             pP[:] = np.nan
             for b, f in enumerate(aux["field"].float().cpu().numpy()):
-                dec = decode_fields(f, K)
+                dec = decode_fields(f, K, smooth_px=cfg.field_smooth_px)
                 if dec is not None:
                     pP[b], pB[b] = dec
         has_gt = "poly_valid" in batch

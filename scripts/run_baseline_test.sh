@@ -4,10 +4,13 @@
 # --split test, so the numbers compare one-to-one with val_eval.
 #
 #   APPROACH=hrnet   ROOT/hrnet_s<SEED>/best_model.pt                            -> compare as hrnet:poly
-#   APPROACH=nnunet  NNUNET_DIR/results/Dataset501_NeedleShaft/<trainer>__nnUNetPlans__2d/fold_0/<checkpoint>
+#   APPROACH=nnunet  NNUNET_DIR/results[_s<SEED> if SEED != 29]/Dataset501_NeedleShaft/<trainer>__nnUNetPlans__2d/fold_0/<checkpoint>
 #                                                                                -> compare as nnunet:post
+#   APPROACH=transunet | sam  ROOT/<arch>_s<SEED>/best_model.pt (scripts/baseline_seg.py)     -> transunet:post, sam:post
+#   APPROACH=midpose ROOT/midpose_s<SEED>/yolo/weights/best.pt (scripts/baseline_midpose.py)  -> midpose:poly
 #   APPROACH=both    (default) HRNet first, then nnU-Net
-#   APPROACH=E2 (baseline, E1, E4)  the study's own arms: ROOT/<arm>_s<SEED>/best_model.pt -> E2:poly, baseline:post
+#   APPROACH=E2 (baseline, E1, E1raw, E4)  the study's own arms: ROOT/<arm>_s<SEED>/best_model.pt -> E2:poly, baseline:post
+#   APPROACH=E1raw   E1 weights (linked from ROOT/E1_s<SEED>), decoder without skeleton smoothing -> E1raw:poly
 #   APPROACH="baseline E2 hrnet nnunet"  several, in that order
 #
 # Checkpoints trained elsewhere (Colab) work: the model is built from BASE (+ the arm's switches) and only the
@@ -23,7 +26,7 @@
 #          (SMOKE=1: ROOT/<approach>_s<seed>/test_smoke/{test_eval,test_sequences,test_eval.log})
 #
 # Options (environment variables; the defaults match run_baselines.sh):
-#   APPROACH  hrnet | nnunet | both | baseline | E1 | E2 | E4, space separated (default both)
+#   APPROACH  hrnet | nnunet | transunet | sam | midpose | both | baseline | E1 | E1raw | E2 | E4, space separated (default both)
 #   SEED      default 29 (names the run folders)
 #   GPU       CUDA device id, default 0               BASE  default configs/local/polyline768.yaml
 #   ROOT      results root, default outputs/polyline
@@ -102,7 +105,7 @@ run_hrnet() {
 
 run_nnunet() {
   local run=$ROOT/nnunet_s$SEED
-  local folder=$NNUNET_DIR/results/Dataset501_NeedleShaft/${NNUNET_TRAINER}__nnUNetPlans__2d
+  local folder=$NNUNET_DIR/results$([[ $SEED == 29 ]] || echo _s$SEED)/Dataset501_NeedleShaft/${NNUNET_TRAINER}__nnUNetPlans__2d
   [[ -f "$folder/fold_0/$NNUNET_CKPT" ]] || { log "nnunet: no $folder/fold_0/$NNUNET_CKPT (copy it from Drive)"; return 1; }
   if [[ ! -x "$NNUNET_VENV/bin/nnUNetv2_train" ]]; then      # same environment as run_baselines.sh
     log "nnunet: creating $NNUNET_VENV (project lock + nnunetv2)"
@@ -115,7 +118,7 @@ run_nnunet() {
     uv pip install -q --python "$NNUNET_VENV/bin/python" --reinstall --no-deps opencv-contrib-python==5.0.0.93
   fi
   mkdir -p "$run"
-  export nnUNet_raw=$NNUNET_DIR/raw nnUNet_preprocessed=$NNUNET_DIR/preprocessed nnUNet_results=$NNUNET_DIR/results
+  export nnUNet_raw=$NNUNET_DIR/raw nnUNet_preprocessed=$NNUNET_DIR/preprocessed nnUNet_results=$NNUNET_DIR/results$([[ $SEED == 29 ]] || echo _s$SEED)
   local out args=("${TRAIN_SET[@]}" "${EVAL_SET[@]}")
   out=$(results_dir "$run")
   [[ $SMOKE == 1 ]] && args+=("${SPLIT}_json=$out/$SPLIT.json")
@@ -126,15 +129,48 @@ run_nnunet() {
   log "nnunet: done -> $out/${SPLIT}_eval"
 }
 
+# transformer segmenters (scripts/baseline_seg.py): weights from ROOT/<arch>_s<SEED>/best_model.pt
+run_seg() {
+  local arch=$1 run=$ROOT/$1_s$SEED
+  [[ -f "$run/best_model.pt" ]] || { log "$arch: no $run/best_model.pt"; return 1; }
+  local out args=(output_dir="$run" "${EVAL_SET[@]}")      # evaluate loads <output_dir>/best_model.pt
+  out=$(results_dir "$run")
+  [[ $SMOKE == 1 ]] && args+=("${SPLIT}_json=$out/$SPLIT.json")
+  log "$arch: evaluating $run/best_model.pt on $JSON -> $out/${SPLIT}_eval.log"
+  uv run --no-sync python scripts/baseline_seg.py evaluate --arch "$arch" --config "$BASE" --out "$out" \
+      --split "$SPLIT" --set "${args[@]}" > "$out/${SPLIT}_eval.log" 2>&1 || return 1
+  summary "$out/${SPLIT}_eval.log"
+  log "$arch: done -> $out/${SPLIT}_eval"
+}
+
+# MID-POSE's pose branch (scripts/baseline_midpose.py): its own venv, the authors' ultralytics on PYTHONPATH
+run_midpose() {
+  local run=$ROOT/midpose_s$SEED venv=${MIDPOSE_VENV:-$HOME/venv-midpose}
+  [[ -f "$run/yolo/weights/best.pt" ]] || { log "midpose: no $run/yolo/weights/best.pt"; return 1; }
+  [[ -x "$venv/bin/python" ]] || { log "midpose: no $venv (scripts/run_baselines.sh creates it)"; return 1; }
+  local out args=(output_dir="$run" "${EVAL_SET[@]}")      # evaluate loads <output_dir>/yolo/weights/best.pt
+  out=$(results_dir "$run")
+  [[ $SMOKE == 1 ]] && args+=("${SPLIT}_json=$out/$SPLIT.json")
+  log "midpose: evaluating $run/yolo/weights/best.pt on $JSON -> $out/${SPLIT}_eval.log"
+  PYTHONPATH=$PWD/MID-POSE "$venv/bin/python" scripts/baseline_midpose.py evaluate --config "$BASE" --out "$out" \
+      --split "$SPLIT" --set "${args[@]}" > "$out/${SPLIT}_eval.log" 2>&1 || return 1
+  summary "$out/${SPLIT}_eval.log"
+  log "midpose: done -> $out/${SPLIT}_eval"
+}
+
 # the study's own arms (scripts/launch_polyline.sh): BASE + the arm's head switches, weights from the run folder
 run_arm() {
   local arm=$1 run=$ROOT/$1_s$SEED sw
   case $arm in
     baseline) sw=(shaft_fields=false polyline_head=false) ;;
     E1)       sw=(polyline_head=false) ;;
+    E1raw)    sw=(polyline_head=false field_smooth_px=0) ;;   # E1 weights, decoder without skeleton smoothing
     E2)       sw=() ;;
     E4)       sw=(shaft_fields=false) ;;
   esac
+  if [[ $arm == E1raw && ! -e "$run/best_model.pt" && -f "$ROOT/E1_s$SEED/best_model.pt" ]]; then
+    mkdir -p "$run" && ln -s "$(realpath "$ROOT/E1_s$SEED/best_model.pt")" "$run/best_model.pt"
+  fi
   [[ -f "$run/best_model.pt" ]] || { log "$arm: no $run/best_model.pt (copy it from Drive)"; return 1; }
   local out args=("${sw[@]}" "${EVAL_SET[@]}")
   out=$(results_dir "$run")
@@ -150,15 +186,15 @@ todo=()
 for a in $APPROACH; do
   case $a in
     both) todo+=(hrnet nnunet) ;;
-    hrnet|nnunet|baseline|E1|E2|E4) todo+=("$a") ;;
-    *) echo "APPROACH: unknown '$a' (hrnet, nnunet, both, baseline, E1, E2, E4)"; exit 1 ;;
+    hrnet|nnunet|transunet|sam|midpose|baseline|E1|E1raw|E2|E4) todo+=("$a") ;;
+    *) echo "APPROACH: unknown '$a' (hrnet, nnunet, transunet, sam, midpose, both, baseline, E1, E1raw, E2, E4)"; exit 1 ;;
   esac
 done
 
 log "$SPLIT split $JSON, seed $SEED, GPU ${GPU:-none}, $WORKERS workers"
 failed=()
 for a in "${todo[@]}"; do
-  case $a in hrnet|nnunet) f=run_$a ;; *) f="run_arm $a" ;; esac
+  case $a in hrnet|nnunet|midpose) f=run_$a ;; transunet|sam) f="run_seg $a" ;; *) f="run_arm $a" ;; esac
   $f || { failed+=("$a"); log "$a: FAILED (see its ${SPLIT}_eval.log)"; }
 done
 [[ ${#failed[@]} -eq 0 ]] || { log "failed: ${failed[*]}"; exit 1; }
